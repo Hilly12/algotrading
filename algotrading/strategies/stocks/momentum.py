@@ -6,26 +6,32 @@ Implements:
 - ResidualMomentumStrategy (Section 3.7): Fama-French regression residuals as momentum signal.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.regression import ols_regression, fama_french_regression
-from algotrading.indicators.statistics import rank_percentile
-
+from algotrading.indicators.regression import ols_regression
 
 # ---------------------------------------------------------------------------
 # Section 3.1 -- Price Momentum
 # ---------------------------------------------------------------------------
 
-class PriceMomentumStrategy(Strategy):
+
+class PriceMomentumStrategyConfig(Config):
+    symbols: list[str]
+    formation_period: int = 252
+    skip_period: int = 21
+    long_pct: float = 0.9
+    short_pct: float = 0.1
+
+
+class PriceMomentumStrategy(Strategy[PriceMomentumStrategyConfig]):
     """Cross-sectional price momentum (Section 3.1).
 
     Rank stocks by their cumulative return over a formation period of T months
@@ -49,18 +55,9 @@ class PriceMomentumStrategy(Strategy):
     name: str = "Price Momentum (3.1)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "formation_period": 252,
-            "skip_period": 21,
-            "long_pct": 0.9,
-            "short_pct": 0.1,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -68,14 +65,17 @@ class PriceMomentumStrategy(Strategy):
         # skipping the most recent *skip_period* days.
         momentum_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.formation_period + self.skip_period:
+            if (
+                df is None
+                or len(df) < self.config.formation_period + self.config.skip_period
+            ):
                 continue
             close = df["Close"]
             # Return from T days ago to skip_period days ago
-            end_idx = len(close) - self.skip_period
-            start_idx = end_idx - self.formation_period
+            end_idx = len(close) - self.config.skip_period
+            start_idx = end_idx - self.config.formation_period
             if start_idx < 0:
                 continue
             ret = close.iloc[end_idx] / close.iloc[start_idx] - 1.0
@@ -88,38 +88,51 @@ class PriceMomentumStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
-                weight = 1.0 / max(1, int((ranks >= self.long_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"momentum_return": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
-                weight = -1.0 / max(1, int((ranks <= self.short_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"momentum_return": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
+                weight = 1.0 / max(1, int((ranks >= self.config.long_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "momentum_return": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
+                weight = -1.0 / max(1, int((ranks <= self.config.short_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "momentum_return": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.formation_period + self.skip_period + 10,
+            lookback_days=self.config.formation_period + self.config.skip_period + 10,
         )
 
 
@@ -127,7 +140,16 @@ class PriceMomentumStrategy(Strategy):
 # Section 3.2 -- Earnings Momentum
 # ---------------------------------------------------------------------------
 
-class EarningsMomentumStrategy(Strategy):
+
+class EarningsMomentumStrategyConfig(Config):
+    symbols: list[str]
+    lookback_quarters: int = 8
+    long_pct: float = 0.9
+    short_pct: float = 0.1
+    abnormal_return_window: int = 5
+
+
+class EarningsMomentumStrategy(Strategy[EarningsMomentumStrategyConfig]):
     """Earnings momentum / Post-earnings-announcement drift (Section 3.2).
 
     Rank stocks by Standardized Unexpected Earnings (SUE), defined as:
@@ -155,31 +177,24 @@ class EarningsMomentumStrategy(Strategy):
     name: str = "Earnings Momentum (3.2)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "lookback_quarters": 8,
-            "long_pct": 0.9,
-            "short_pct": 0.1,
-            "abnormal_return_window": 5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
         earnings_data: dict[str, pd.DataFrame] | None = kwargs.get("earnings")
 
         sue_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             if earnings_data and symbol in earnings_data:
                 edf = earnings_data[symbol]
                 if len(edf) < 2:
                     continue
                 surprise = edf["actual_eps"] - edf["expected_eps"]
-                std_surprise = surprise.rolling(self.lookback_quarters, min_periods=2).std()
+                std_surprise = surprise.rolling(
+                    self.config.lookback_quarters, min_periods=2
+                ).std()
                 latest_std = std_surprise.iloc[-1]
                 if latest_std > 0:
                     sue_scores[symbol] = float(surprise.iloc[-1] / latest_std)
@@ -194,15 +209,17 @@ class EarningsMomentumStrategy(Strategy):
                 close = df["Close"]
                 volume = df["Volume"]
                 rets = close.pct_change()
-                vol_zscore = (volume - volume.rolling(60).mean()) / volume.rolling(60).std()
+                vol_zscore = (volume - volume.rolling(60).mean()) / volume.rolling(
+                    60
+                ).std()
                 # Identify potential earnings date: last large volume spike
                 spike_mask = vol_zscore > 2.0
                 if not spike_mask.any():
                     continue
                 last_spike_idx = spike_mask[spike_mask].index[-1]
                 loc = df.index.get_loc(last_spike_idx)
-                window = self.abnormal_return_window
-                abnormal_ret = rets.iloc[max(0, loc - window):loc + window + 1].sum()
+                window = self.config.abnormal_return_window
+                abnormal_ret = rets.iloc[max(0, loc - window) : loc + window + 1].sum()
                 sue_scores[symbol] = float(abnormal_ret)
 
         if len(sue_scores) < 2:
@@ -212,36 +229,49 @@ class EarningsMomentumStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
-                weight = 1.0 / max(1, int((ranks >= self.long_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"sue_score": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
-                weight = -1.0 / max(1, int((ranks <= self.short_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"sue_score": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
+                weight = 1.0 / max(1, int((ranks >= self.config.long_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "sue_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
+                weight = -1.0 / max(1, int((ranks <= self.config.short_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "sue_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=252,
             need_fundamentals=True,
@@ -252,7 +282,16 @@ class EarningsMomentumStrategy(Strategy):
 # Section 3.7 -- Residual Momentum
 # ---------------------------------------------------------------------------
 
-class ResidualMomentumStrategy(Strategy):
+
+class ResidualMomentumStrategyConfig(Config):
+    symbols: list[str]
+    formation_period: int = 252
+    skip_period: int = 21
+    long_pct: float = 0.9
+    short_pct: float = 0.1
+
+
+class ResidualMomentumStrategy(Strategy[ResidualMomentumStrategyConfig]):
     """Residual momentum (Section 3.7).
 
     Run a Fama-French 3-factor (or 4-factor) regression over the formation
@@ -279,18 +318,9 @@ class ResidualMomentumStrategy(Strategy):
     name: str = "Residual Momentum (3.7)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "formation_period": 252,
-            "skip_period": 21,
-            "long_pct": 0.9,
-            "short_pct": 0.1,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -300,9 +330,12 @@ class ResidualMomentumStrategy(Strategy):
             # Fall back to computing a simple market-adjusted return.
             # Build equal-weighted market return from the universe.
             all_rets: dict[str, pd.Series] = {}
-            for sym in self.symbols:
+            for sym in self.config.symbols:
                 df = data.get(sym)
-                if df is not None and len(df) > self.formation_period + self.skip_period:
+                if (
+                    df is not None
+                    and len(df) > self.config.formation_period + self.config.skip_period
+                ):
                     all_rets[sym] = df["Close"].pct_change()
             if not all_rets:
                 return signals
@@ -314,15 +347,18 @@ class ResidualMomentumStrategy(Strategy):
 
         residual_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.formation_period + self.skip_period:
+            if (
+                df is None
+                or len(df) < self.config.formation_period + self.config.skip_period
+            ):
                 continue
             close = df["Close"]
             rets = close.pct_change()
 
-            end_idx = len(rets) - self.skip_period
-            start_idx = end_idx - self.formation_period
+            end_idx = len(rets) - self.config.skip_period
+            start_idx = end_idx - self.config.formation_period
             if start_idx < 0:
                 continue
 
@@ -340,7 +376,9 @@ class ResidualMomentumStrategy(Strategy):
             if len(common_idx) < 30:
                 continue
 
-            result = ols_regression(aligned_rets.loc[common_idx], aligned_factors.loc[common_idx])
+            result = ols_regression(
+                aligned_rets.loc[common_idx], aligned_factors.loc[common_idx]
+            )
             residuals = result["residuals"]
             # Cumulative residual return
             cum_resid = float((1 + residuals).prod() - 1)
@@ -353,37 +391,50 @@ class ResidualMomentumStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
-                weight = 1.0 / max(1, int((ranks >= self.long_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"residual_return": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
-                weight = -1.0 / max(1, int((ranks <= self.short_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"residual_return": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
+                weight = 1.0 / max(1, int((ranks >= self.config.long_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "residual_return": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
+                weight = -1.0 / max(1, int((ranks <= self.config.short_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "residual_return": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.formation_period + self.skip_period + 10,
+            lookback_days=self.config.formation_period + self.config.skip_period + 10,
             extra={"factors": ["MKT", "SMB", "HML", "MOM"]},
         )

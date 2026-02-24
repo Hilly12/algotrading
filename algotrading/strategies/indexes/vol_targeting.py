@@ -13,25 +13,36 @@ Implements:
   avoid excessive turnover.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.volatility import historical_volatility, ewma_volatility
-
+from algotrading.indicators.volatility import ewma_volatility, historical_volatility
 
 # ---------------------------------------------------------------------------
 # Section 6.5 -- Index Volatility Targeting
 # ---------------------------------------------------------------------------
 
-class VolatilityTargeting(Strategy):
+
+class VolatilityTargetingConfig(Config):
+    symbols: list[str]
+    index_symbol: str = "SPY"
+    riskfree_symbol: str = "SHY"
+    target_vol: float = 0.10
+    vol_lookback: int = 21
+    vol_method: str = "ewma"
+    max_leverage: float = 2.0
+    min_weight: float = 0.0
+    rebalance_threshold: float = 0.10
+
+
+class VolatilityTargeting(Strategy[VolatilityTargetingConfig]):
     """Constant-volatility portfolio targeting (Section 6.5).
 
     Many institutional investors scale their index exposure dynamically
@@ -78,38 +89,23 @@ class VolatilityTargeting(Strategy):
     name: str = "Volatility Targeting (6.5)"
     asset_classes: list[AssetClass] = [AssetClass.INDEX, AssetClass.ETF]
 
-    def __init__(self, symbols: list[str] | None = None, **params: Any) -> None:
-        self.symbols = symbols or []
-        defaults = {
-            "index_symbol": "SPY",
-            "riskfree_symbol": "SHY",
-            "target_vol": 0.10,
-            "vol_lookback": 21,
-            "vol_method": "ewma",
-            "max_leverage": 2.0,
-            "min_weight": 0.0,
-            "rebalance_threshold": 0.10,
-        }
-        defaults.update(params)
-        # Track previous weight for rebalance filter
-        self._prev_weight: float | None = None
-        super().__init__(**defaults)
-
     def _estimate_vol(self, close: pd.Series) -> float:
         """Estimate current annualized volatility."""
-        if self.vol_method == "ewma":
-            vol_series = ewma_volatility(close, span=self.vol_lookback)
+        if self.config.vol_method == "ewma":
+            vol_series = ewma_volatility(close, span=self.config.vol_lookback)
         else:
-            vol_series = historical_volatility(close, window=self.vol_lookback)
+            vol_series = historical_volatility(close, window=self.config.vol_lookback)
         v = vol_series.iloc[-1]
         return float(v) if not np.isnan(v) else 0.0
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        index_df = data.get(self.index_symbol)
-        if index_df is None or len(index_df) < self.vol_lookback + 2:
+        index_df = data.get(self.config.index_symbol)
+        if index_df is None or len(index_df) < self.config.vol_lookback + 2:
             return signals
 
         close = index_df["Close"]
@@ -120,7 +116,7 @@ class VolatilityTargeting(Strategy):
             return [
                 Signal(
                     timestamp=now,
-                    symbol=self.riskfree_symbol,
+                    symbol=self.config.riskfree_symbol,
                     signal_type=SignalType.LONG,
                     strength=0.5,
                     target_weight=1.0,
@@ -131,8 +127,10 @@ class VolatilityTargeting(Strategy):
         # ------------------------------------------------------------------
         # Compute target weight
         # ------------------------------------------------------------------
-        raw_weight = self.target_vol / current_vol
-        weight = float(np.clip(raw_weight, self.min_weight, self.max_leverage))
+        raw_weight = self.config.target_vol / current_vol
+        weight = float(
+            np.clip(raw_weight, self.config.min_weight, self.config.max_leverage)
+        )
         riskfree_weight = 1.0 - weight
 
         # ------------------------------------------------------------------
@@ -140,7 +138,7 @@ class VolatilityTargeting(Strategy):
         # ------------------------------------------------------------------
         if self._prev_weight is not None and self._prev_weight > 0:
             relative_change = abs(weight - self._prev_weight) / self._prev_weight
-            if relative_change < self.rebalance_threshold:
+            if relative_change < self.config.rebalance_threshold:
                 # Change is too small -- no rebalance
                 return signals
 
@@ -151,54 +149,63 @@ class VolatilityTargeting(Strategy):
         # ------------------------------------------------------------------
         strength = min(1.0, abs(weight - 1.0) + 0.5)  # higher when further from 1x
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.index_symbol,
-            signal_type=SignalType.LONG,
-            strength=strength,
-            target_weight=weight,
-            metadata={
-                "current_vol": current_vol,
-                "target_vol": self.target_vol,
-                "raw_weight": float(raw_weight),
-                "clamped_weight": weight,
-            },
-        ))
-
-        if riskfree_weight > 0:
-            signals.append(Signal(
+        signals.append(
+            Signal(
                 timestamp=now,
-                symbol=self.riskfree_symbol,
+                symbol=self.config.index_symbol,
                 signal_type=SignalType.LONG,
                 strength=strength,
-                target_weight=riskfree_weight,
+                target_weight=weight,
                 metadata={
                     "current_vol": current_vol,
-                    "riskfree_allocation": riskfree_weight,
+                    "target_vol": self.config.target_vol,
+                    "raw_weight": float(raw_weight),
+                    "clamped_weight": weight,
                 },
-            ))
+            )
+        )
+
+        if riskfree_weight > 0:
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.riskfree_symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    target_weight=riskfree_weight,
+                    metadata={
+                        "current_vol": current_vol,
+                        "riskfree_allocation": riskfree_weight,
+                    },
+                )
+            )
         elif riskfree_weight < 0:
             # Leveraged scenario -- effectively borrowing at risk-free rate
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.riskfree_symbol,
-                signal_type=SignalType.SHORT,
-                strength=strength,
-                target_weight=riskfree_weight,
-                metadata={
-                    "current_vol": current_vol,
-                    "leverage_borrowing": -riskfree_weight,
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.riskfree_symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=strength,
+                    target_weight=riskfree_weight,
+                    metadata={
+                        "current_vol": current_vol,
+                        "leverage_borrowing": -riskfree_weight,
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
-        all_symbols = list(set(
-            self.symbols + [self.index_symbol, self.riskfree_symbol]
-        ))
+        all_symbols = list(
+            set(
+                self.config.symbols
+                + [self.config.index_symbol, self.config.riskfree_symbol]
+            )
+        )
         return DataRequirements(
             symbols=all_symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.vol_lookback + 20,
+            lookback_days=self.config.vol_lookback + 20,
         )

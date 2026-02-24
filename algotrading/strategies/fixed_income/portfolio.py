@@ -9,20 +9,27 @@ Implements:
   regular rebalancing to maintain constant portfolio duration.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from pydantic import computed_field
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class BulletPortfolioStrategy(Strategy):
+class BulletPortfolioStrategyConfig(Config):
+    symbols: list[str]
+    target_duration: float = 5.0
+    rate_lookback: int = 60
+
+
+class BulletPortfolioStrategy(Strategy[BulletPortfolioStrategyConfig]):
     """Bullet Portfolio (Section 5.2).
 
     All bonds concentrated at a single maturity point.  The target maturity
@@ -45,34 +52,27 @@ class BulletPortfolioStrategy(Strategy):
     name: str = "Bullet Portfolio (5.2)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "target_duration": 5.0,
-            "rate_lookback": 60,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        # Bond metadata: kwargs["bond_info"] = dict[str, dict] with keys:
+        # Bond metadata: kwargs["bond_info"] = dict[str, BondInfo] with keys:
         #   "duration", "maturity", "yield", "coupon"
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
         # Estimate rate direction from yield data
         rate_direction = 0.0  # positive = rates rising
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is not None and len(df) >= self.rate_lookback:
+            if df is not None and len(df) >= self.config.rate_lookback:
                 # Use close price (or yield if available) to estimate trend
                 close = df["Close"]
-                if len(close) >= self.rate_lookback:
-                    recent = close.iloc[-self.rate_lookback:]
+                if len(close) >= self.config.rate_lookback:
+                    recent = close.iloc[-self.config.rate_lookback :]
                     # For bonds: falling price = rising rates
                     ret = (recent.iloc[-1] / recent.iloc[0]) - 1.0
                     rate_direction -= ret  # negative return -> positive rate direction
@@ -81,20 +81,19 @@ class BulletPortfolioStrategy(Strategy):
         # Select target maturity based on rate outlook
         if rate_direction > 0:
             # Rates rising: prefer shorter duration
-            ideal_duration = self.target_duration * 0.7
+            ideal_duration = self.config.target_duration * 0.7
         elif rate_direction < 0:
             # Rates falling: prefer longer duration
-            ideal_duration = self.target_duration * 1.3
+            ideal_duration = self.config.target_duration * 1.3
         else:
-            ideal_duration = self.target_duration
+            ideal_duration = self.config.target_duration
 
         # Find bonds closest to ideal duration
         candidates: list[tuple[str, float, float]] = []
-        for symbol in self.symbols:
-            info = bond_info.get(symbol, {})
-            duration = info.get("duration")
-            if duration is not None:
-                candidates.append((symbol, duration, abs(duration - ideal_duration)))
+        for symbol in self.config.symbols:
+            info = bond_info.get(symbol, BondInfo())
+            if info.duration:
+                candidates.append((symbol, info.duration, abs(info.duration - ideal_duration)))
 
         if not candidates:
             return signals
@@ -107,33 +106,44 @@ class BulletPortfolioStrategy(Strategy):
         weight = 1.0 / n_bonds
 
         for symbol, duration, _ in candidates[:n_bonds]:
-            strength = float(max(0.3, 1.0 - abs(duration - ideal_duration) / ideal_duration))
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=min(strength, 1.0),
-                target_weight=weight,
-                metadata={
-                    "strategy": "bullet",
-                    "bond_duration": float(duration),
-                    "ideal_duration": float(ideal_duration),
-                    "rate_direction": float(rate_direction),
-                },
-            ))
+            strength = float(
+                max(0.3, 1.0 - abs(duration - ideal_duration) / ideal_duration)
+            )
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=min(strength, 1.0),
+                    target_weight=weight,
+                    metadata={
+                        "strategy": "bullet",
+                        "bond_duration": float(duration),
+                        "ideal_duration": float(ideal_duration),
+                        "rate_direction": float(rate_direction),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.rate_lookback + 10,
+            lookback_days=self.config.rate_lookback + 10,
             extra={"bond_info": True},
         )
 
 
-class BarbellPortfolioStrategy(Strategy):
+class BarbellPortfolioStrategyConfig(Config):
+    symbols: list[str]
+    short_symbols: list[str] = []
+    long_symbols: list[str] = []
+    target_duration: float = 5.0
+
+
+class BarbellPortfolioStrategy(Strategy[BarbellPortfolioStrategyConfig]):
     """Barbell Portfolio (Section 5.3).
 
     Combine short-maturity and long-maturity bonds, skipping intermediate
@@ -159,35 +169,26 @@ class BarbellPortfolioStrategy(Strategy):
     name: str = "Barbell Portfolio (5.3)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_symbols": [],
-            "long_symbols": [],
-            "target_duration": 5.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
-        short_syms = self.short_symbols if self.short_symbols else []
-        long_syms = self.long_symbols if self.long_symbols else []
+        short_syms = self.config.short_symbols if self.config.short_symbols else []
+        long_syms = self.config.long_symbols if self.config.long_symbols else []
 
         # Auto-detect short/long if not specified
         if not short_syms or not long_syms:
             durations: list[tuple[str, float]] = []
-            for sym in self.symbols:
-                info = bond_info.get(sym, {})
-                dur = info.get("duration")
-                if dur is not None:
-                    durations.append((sym, dur))
+            for sym in self.config.symbols:
+                info = bond_info.get(sym, BondInfo())
+                if info.duration:
+                    durations.append((sym, info.duration))
             durations.sort(key=lambda x: x[1])
             if len(durations) < 2:
                 return signals
@@ -196,8 +197,10 @@ class BarbellPortfolioStrategy(Strategy):
             long_syms = [s for s, _ in durations[mid:]]
 
         # Compute average durations for each wing
-        short_durations = [bond_info.get(s, {}).get("duration", 1.0) for s in short_syms]
-        long_durations = [bond_info.get(s, {}).get("duration", 10.0) for s in long_syms]
+        short_durations = [
+            (bond_info.get(s, BondInfo()).duration or 1.0) for s in short_syms
+        ]
+        long_durations = [(bond_info.get(s, BondInfo()).duration or 10.0) for s in long_syms]
 
         d_short = np.mean(short_durations) if short_durations else 1.0
         d_long = np.mean(long_durations) if long_durations else 10.0
@@ -206,7 +209,7 @@ class BarbellPortfolioStrategy(Strategy):
             return signals
 
         # Solve for weights: w_long * D_long + (1-w_long) * D_short = D_target
-        w_long = (self.target_duration - d_short) / (d_long - d_short)
+        w_long = (self.config.target_duration - d_short) / (d_long - d_short)
         w_long = float(np.clip(w_long, 0.0, 1.0))
         w_short = 1.0 - w_long
 
@@ -215,49 +218,62 @@ class BarbellPortfolioStrategy(Strategy):
         long_weight = w_long / max(len(long_syms), 1)
 
         for sym in short_syms:
-            dur = bond_info.get(sym, {}).get("duration", d_short)
-            signals.append(Signal(
-                timestamp=now,
-                symbol=sym,
-                signal_type=SignalType.LONG,
-                strength=0.7,
-                target_weight=short_weight,
-                metadata={
-                    "strategy": "barbell",
-                    "wing": "short",
-                    "duration": float(dur),
-                    "wing_weight": float(w_short),
-                },
-            ))
+            dur = bond_info.get(sym, BondInfo()).duration or d_short
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=sym,
+                    signal_type=SignalType.LONG,
+                    strength=0.7,
+                    target_weight=short_weight,
+                    metadata={
+                        "strategy": "barbell",
+                        "wing": "short",
+                        "duration": float(dur),
+                        "wing_weight": float(w_short),
+                    },
+                )
+            )
 
         for sym in long_syms:
-            dur = bond_info.get(sym, {}).get("duration", d_long)
-            signals.append(Signal(
-                timestamp=now,
-                symbol=sym,
-                signal_type=SignalType.LONG,
-                strength=0.7,
-                target_weight=long_weight,
-                metadata={
-                    "strategy": "barbell",
-                    "wing": "long",
-                    "duration": float(dur),
-                    "wing_weight": float(w_long),
-                },
-            ))
+            dur = bond_info.get(sym, BondInfo()).duration or d_long
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=sym,
+                    signal_type=SignalType.LONG,
+                    strength=0.7,
+                    target_weight=long_weight,
+                    metadata={
+                        "strategy": "barbell",
+                        "wing": "long",
+                        "duration": float(dur),
+                        "wing_weight": float(w_long),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},
         )
 
 
-class LadderPortfolioStrategy(Strategy):
+class LadderPortfolioStrategyConfig(Config):
+    symbols: list[str]
+
+    @computed_field
+    @property
+    def n_rungs(self) -> int:
+        return len(self.symbols)
+
+
+class LadderPortfolioStrategy(Strategy[LadderPortfolioStrategyConfig]):
     """Ladder Portfolio (Section 5.4).
 
     Equal allocation across bonds of different maturities (e.g., 1, 2, 3, ...,
@@ -275,33 +291,27 @@ class LadderPortfolioStrategy(Strategy):
     name: str = "Ladder Portfolio (5.4)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "n_rungs": len(symbols),
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
 
         # Sort symbols by maturity if bond_info available
         if bond_info:
             sorted_syms = sorted(
-                [s for s in self.symbols if s in bond_info],
-                key=lambda s: bond_info[s].get("maturity", 0),
+                [s for s in self.config.symbols if s in bond_info],
+                key=lambda s: bond_info[s].maturity,
             )
         else:
-            sorted_syms = list(self.symbols)
+            sorted_syms = list(self.config.symbols)
 
         if not sorted_syms:
             return signals
 
-        n_rungs = min(self.n_rungs, len(sorted_syms))
+        n_rungs = min(self.config.n_rungs, len(sorted_syms))
         # Select evenly spaced rungs
         if len(sorted_syms) > n_rungs:
             indices = np.linspace(0, len(sorted_syms) - 1, n_rungs, dtype=int)
@@ -315,28 +325,30 @@ class LadderPortfolioStrategy(Strategy):
             duration = None
             maturity = None
             if bond_info and symbol in bond_info:
-                duration = bond_info[symbol].get("duration")
-                maturity = bond_info[symbol].get("maturity")
+                duration = bond_info[symbol].duration if bond_info[symbol].duration else None
+                maturity = bond_info[symbol].maturity if bond_info[symbol].maturity else None
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=0.6,
-                target_weight=weight,
-                metadata={
-                    "strategy": "ladder",
-                    "duration": float(duration) if duration else None,
-                    "maturity": float(maturity) if maturity else None,
-                    "n_rungs": n_rungs,
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=0.6,
+                    target_weight=weight,
+                    metadata={
+                        "strategy": "ladder",
+                        "duration": float(duration) if duration else None,
+                        "maturity": float(maturity) if maturity else None,
+                        "n_rungs": n_rungs,
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},

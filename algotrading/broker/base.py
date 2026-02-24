@@ -35,7 +35,16 @@ class Broker(ABC):
     def get_account(self) -> AccountInfo:
         """Get account information."""
 
-    def on_bar(self, symbol: str, open: float, high: float, low: float, close: float, volume: float, timestamp: datetime) -> list[Fill]:
+    def on_bar(
+        self,
+        symbol: str,
+        open: float,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+        timestamp: datetime,
+    ) -> list[Fill]:
         """Process a new bar — used by simulated broker to check limit/stop orders.
         Live brokers can ignore this."""
         return []

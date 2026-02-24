@@ -15,14 +15,13 @@ Long Box (2.52):
     when options are mispriced.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
@@ -36,7 +35,15 @@ from .helpers import (
 )
 
 
-class LongBox(Strategy):
+class LongBoxConfig(Config):
+    underlying: str
+    lower_offset: float = 0.03
+    upper_offset: float = 0.03
+    risk_free_rate: float = 0.05
+    min_edge: float = 0.10
+
+
+class LongBox(Strategy[LongBoxConfig]):
     """Long Box Spread (Section 2.52).
 
     Legs:
@@ -62,47 +69,26 @@ class LongBox(Strategy):
     name = "Long Box"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        lower_offset: float = 0.03,
-        upper_offset: float = 0.03,
-        risk_free_rate: float = 0.05,
-        min_edge: float = 0.10,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            lower_offset=lower_offset,
-            upper_offset=upper_offset,
-            risk_free_rate=risk_free_rate,
-            min_edge=min_edge,
-            **params,
-        )
-        self.underlying = underlying
-        self.lower_offset = lower_offset
-        self.upper_offset = upper_offset
-        self.risk_free_rate = risk_free_rate
-        self.min_edge = min_edge
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        k1_target = spot * (1 - self.lower_offset)
-        k2_target = spot * (1 + self.upper_offset)
+        k1_target = spot * (1 - self.config.lower_offset)
+        k2_target = spot * (1 + self.config.upper_offset)
 
         k1_call = find_nearest_to_target(chain, k1_target, "call")
         k2_call = find_nearest_to_target(chain, k2_target, "call")
         k1_put = find_nearest_to_target(chain, k1_target, "put")
         k2_put = find_nearest_to_target(chain, k2_target, "put")
 
-        if any(q is None for q in [k1_call, k2_call, k1_put, k2_put]):
+        if k1_call is None or k2_call is None or k1_put is None or k2_put is None:
             return []
         if k1_call.strike >= k2_call.strike:
             return []
@@ -118,39 +104,57 @@ class LongBox(Strategy):
         # Approximate DTE from the call expiry
         dte_years = max((k1_call.expiry - chain.timestamp).days / 365.0, 1 / 365)
         box_payoff = k2_call.strike - k1_call.strike
-        fair_value = box_payoff * np.exp(-self.risk_free_rate * dte_years)
+        fair_value = box_payoff * np.exp(-self.config.risk_free_rate * dte_years)
 
         edge = fair_value - net_cost
-        if edge < self.min_edge:
+        if edge < self.config.min_edge:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1_call), SignalType.LONG, price_target=mid_price(k1_call)),
-            make_leg(make_option_symbol(self.underlying, k2_call), SignalType.SHORT, price_target=mid_price(k2_call)),
-            make_leg(make_option_symbol(self.underlying, k2_put), SignalType.LONG, price_target=mid_price(k2_put)),
-            make_leg(make_option_symbol(self.underlying, k1_put), SignalType.SHORT, price_target=mid_price(k1_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_call),
+                SignalType.LONG,
+                price_target=mid_price(k1_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_call),
+                SignalType.SHORT,
+                price_target=mid_price(k2_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_put),
+                SignalType.LONG,
+                price_target=mid_price(k2_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_put),
+                SignalType.SHORT,
+                price_target=mid_price(k1_put),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=min(edge / box_payoff, 1.0),
-            metadata={
-                "strategy": "long_box",
-                "K1": k1_call.strike,
-                "K2": k2_call.strike,
-                "net_cost": net_cost,
-                "fair_value": round(fair_value, 4),
-                "edge": round(edge, 4),
-                "box_payoff": box_payoff,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=min(edge / box_payoff, 1.0),
+                metadata={
+                    "strategy": "long_box",
+                    "K1": k1_call.strike,
+                    "K2": k2_call.strike,
+                    "net_cost": net_cost,
+                    "fair_value": round(fair_value, 4),
+                    "edge": round(edge, 4),
+                    "box_payoff": box_payoff,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             need_options_chain=True,

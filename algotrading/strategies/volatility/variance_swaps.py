@@ -12,20 +12,27 @@ This strategy is closely related to the VRP strategy but uses the variance
 swap instrument directly rather than delta-hedged options.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class VarianceSwapStrategy(Strategy):
+class VarianceSwapStrategyConfig(Config):
+    symbols: list[str]
+    rv_window: int = 21
+    rv_long_window: int = 63
+    entry_ratio: float = 1.2
+    forecast_blend: float = 0.7
+
+
+class VarianceSwapStrategy(Strategy[VarianceSwapStrategyConfig]):
     """Variance Swap Trading (Section 7.6).
 
     Compares the variance swap strike (implied variance) to a forecast of
@@ -56,39 +63,33 @@ class VarianceSwapStrategy(Strategy):
     name: str = "Variance Swap Trading (7.6)"
     asset_classes: list[AssetClass] = [AssetClass.VOLATILITY, AssetClass.SWAP]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "rv_window": 21,
-            "rv_long_window": 63,
-            "entry_ratio": 1.2,
-            "forecast_blend": 0.7,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _forecast_realized_variance(self, close: pd.Series) -> float:
         """Blended short/long term realized variance forecast."""
         log_rets = np.log(close / close.shift(1)).dropna()
-        if len(log_rets) < self.rv_long_window:
+        if len(log_rets) < self.config.rv_long_window:
             return float("nan")
 
-        short_rv = log_rets.iloc[-self.rv_window:].var() * 252.0
-        long_rv = log_rets.iloc[-self.rv_long_window:].var() * 252.0
+        short_rv = log_rets.iloc[-self.config.rv_window :].var() * 252.0
+        long_rv = log_rets.iloc[-self.config.rv_long_window :].var() * 252.0
 
-        blended = self.forecast_blend * short_rv + (1.0 - self.forecast_blend) * long_rv
+        blended = (
+            self.config.forecast_blend * short_rv
+            + (1.0 - self.config.forecast_blend) * long_rv
+        )
         return float(blended)
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         var_swap_strikes: dict[str, float] | None = kwargs.get("var_swap_strike")
         implied_vols: dict[str, float] | None = kwargs.get("implied_vol")
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.rv_long_window + 5:
+            if df is None or len(df) < self.config.rv_long_window + 5:
                 continue
 
             close = df["Close"]
@@ -108,47 +109,53 @@ class VarianceSwapStrategy(Strategy):
 
             ratio = implied_var / rv_forecast
 
-            if ratio > self.entry_ratio:
+            if ratio > self.config.entry_ratio:
                 # Implied variance expensive: sell variance swap
-                strength = float(min((ratio - self.entry_ratio) / 0.5, 1.0))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    metadata={
-                        "strategy": "short_variance_swap",
-                        "implied_variance": float(implied_var),
-                        "realized_variance_forecast": float(rv_forecast),
-                        "implied_vol": float(np.sqrt(implied_var)),
-                        "realized_vol_forecast": float(np.sqrt(rv_forecast)),
-                        "iv_rv_ratio": float(ratio),
-                    },
-                ))
-            elif ratio < 1.0 / self.entry_ratio:
+                strength = float(min((ratio - self.config.entry_ratio) / 0.5, 1.0))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        metadata={
+                            "strategy": "short_variance_swap",
+                            "implied_variance": float(implied_var),
+                            "realized_variance_forecast": float(rv_forecast),
+                            "implied_vol": float(np.sqrt(implied_var)),
+                            "realized_vol_forecast": float(np.sqrt(rv_forecast)),
+                            "iv_rv_ratio": float(ratio),
+                        },
+                    )
+                )
+            elif ratio < 1.0 / self.config.entry_ratio:
                 # Implied variance cheap: buy variance swap
-                strength = float(min((1.0 / ratio - self.entry_ratio) / 0.5, 1.0))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    metadata={
-                        "strategy": "long_variance_swap",
-                        "implied_variance": float(implied_var),
-                        "realized_variance_forecast": float(rv_forecast),
-                        "implied_vol": float(np.sqrt(implied_var)),
-                        "realized_vol_forecast": float(np.sqrt(rv_forecast)),
-                        "iv_rv_ratio": float(ratio),
-                    },
-                ))
+                strength = float(
+                    min((1.0 / ratio - self.config.entry_ratio) / 0.5, 1.0)
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        metadata={
+                            "strategy": "long_variance_swap",
+                            "implied_variance": float(implied_var),
+                            "realized_variance_forecast": float(rv_forecast),
+                            "implied_vol": float(np.sqrt(implied_var)),
+                            "realized_vol_forecast": float(np.sqrt(rv_forecast)),
+                            "iv_rv_ratio": float(ratio),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.rv_long_window + 20,
+            lookback_days=self.config.rv_long_window + 20,
             extra={"var_swap_strike": True, "implied_vol": True},
         )

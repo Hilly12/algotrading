@@ -1,13 +1,12 @@
 """Base strategy abstract class."""
 
-from __future__ import annotations
-
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
 import pandas as pd
 
+from .base_config import Config
 from .signal import Signal
 from .types import AssetClass, Timeframe
 
@@ -25,7 +24,7 @@ class DataRequirements:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-class Strategy(ABC):
+class Strategy[ConfigT: Config](ABC):
     """Base class for all trading strategies.
 
     Every strategy must implement:
@@ -33,18 +32,51 @@ class Strategy(ABC):
     - asset_classes: which asset classes this strategy trades
     - generate_signals(): produce trading signals from data
     - required_data(): declare data needs
+
+    Subclasses parameterize the generic: ``class Foo(Strategy[FooConfig])``.
+    The inherited ``__init__`` accepts and validates the typed config.
     """
 
     name: str = "Unnamed Strategy"
     asset_classes: list[AssetClass] = []
 
-    def __init__(self, **params: Any) -> None:
-        self.params = params
-        for key, value in params.items():
-            setattr(self, key, value)
+    def __init__(self, config: ConfigT) -> None:
+        expected = self._config_type()
+        if expected is None:
+            raise TypeError(
+                f"{type(self).__name__} is not parameterized with a Config type."
+            )
+        if not isinstance(config, expected):
+            raise TypeError(
+                f"{type(self).__name__} expects {expected.__name__}, "
+                f"got {type(config).__name__}"
+            )
+        self._config = config
+
+    @classmethod
+    def _config_type(cls) -> type[Config] | None:
+        """Extract the concrete Config type from the generic parameter."""
+        for base in getattr(cls, "__orig_bases__", ()):
+            origin = getattr(base, "__origin__", None)
+            if origin is Strategy:
+                args = getattr(base, "__args__", ())
+                if args:
+                    if not isinstance(args[0], type) or not issubclass(args[0], Config):
+                        raise TypeError(
+                            f"{cls.__name__} expects a Config type, "
+                            f"got {args[0].__name__} ({args[0]})"
+                        )
+                    return args[0]
+        return None
+
+    @property
+    def config(self) -> ConfigT:
+        return self._config
 
     @abstractmethod
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         """Produce trading signals from market data.
 
         Args:
@@ -67,4 +99,4 @@ class Strategy(ABC):
         """Called on each new bar. Override for event-driven strategies."""
 
     def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(name={self.name!r}, params={self.params})"
+        return f"{self.__class__.__name__}(name={self.name!r}, config={self.config})"

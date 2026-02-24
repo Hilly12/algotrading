@@ -6,21 +6,34 @@ commodities, and more. Supports both backtesting and live trading with a
 broker-agnostic design and pluggable data layer.
 """
 
-from .core.strategy import Strategy, DataRequirements
-from .core.signal import Signal, SignalLeg, SignalType
-from .core.types import AssetClass, Timeframe, Asset, Side, OrderType
-from .core.portfolio import Portfolio
-from .core.risk import RiskManager, RiskLimits
-from .core.position import Position, Trade
-from .data.base import DataProvider
-from .data.yahoo import YahooDataProvider
-from .data.csv_provider import CSVDataProvider
 from .broker.base import Broker
+from .broker.models import Fill, Order
 from .broker.simulated import SimulatedBroker
-from .broker.models import Order, Fill
+from .core.portfolio import Portfolio
+from .core.position import Position, Trade
+from .core.risk import RiskLimits, RiskManager
+from .core.signal import Signal, SignalLeg, SignalType
+from .core.strategy import DataRequirements, Strategy
+from .core.market_data import (
+    Announcement,
+    BondInfo,
+    ConvertibleInfo,
+    Deal,
+    DividendData,
+    FundamentalData,
+    InflationData,
+    InflationForecast,
+    MacroIndicators,
+    MBSInfo,
+    TrancheData,
+)
+from .core.types import Asset, AssetClass, OrderType, Side, Timeframe
+from .data.base import DataProvider
+from .data.csv_provider import CSVDataProvider
+from .data.yahoo import YahooDataProvider
 from .engine.backtest import Backtester, BacktestResult
 from .engine.live import LiveTrader
-from .engine.metrics import compute_metrics, PerformanceMetrics
+from .engine.metrics import PerformanceMetrics, compute_metrics
 
 __version__ = "0.1.0"
 
@@ -41,6 +54,18 @@ __all__ = [
     "Trade",
     "RiskManager",
     "RiskLimits",
+    # Market data models
+    "BondInfo",
+    "FundamentalData",
+    "ConvertibleInfo",
+    "MBSInfo",
+    "TrancheData",
+    "Deal",
+    "Announcement",
+    "InflationData",
+    "InflationForecast",
+    "DividendData",
+    "MacroIndicators",
     # Data
     "DataProvider",
     "YahooDataProvider",

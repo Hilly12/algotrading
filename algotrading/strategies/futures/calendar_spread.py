@@ -14,22 +14,28 @@ spread is positive. The strategy mean-reverts deviations from the
 historical average spread.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.statistics import zscore
-from algotrading.indicators.volatility import historical_volatility
 
 
-class CalendarSpreadStrategy(Strategy):
+class CalendarSpreadStrategyConfig(Config):
+    symbols: list[str]
+    lookback: int = 60
+    entry_z: float = 2.0
+    exit_z: float = 0.5
+    use_log_spread: bool = False
+    vol_scale: bool = True
+
+
+class CalendarSpreadStrategy(Strategy[CalendarSpreadStrategyConfig]):
     """Calendar spread / term structure strategy (Section 10.2).
 
     Constructs a spread between near-month and far-month futures contracts
@@ -61,27 +67,17 @@ class CalendarSpreadStrategy(Strategy):
     name: str = "Calendar Spread (10.2)"
     asset_classes: list[AssetClass] = [AssetClass.FUTURE]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "lookback": 60,
-            "entry_z": 2.0,
-            "exit_z": 0.5,
-            "use_log_spread": False,
-            "vol_scale": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        if len(self.symbols) < 2:
+        if len(self.config.symbols) < 2:
             return signals
 
-        near_sym = self.symbols[0]
-        far_sym = self.symbols[1]
+        near_sym = self.config.symbols[0]
+        far_sym = self.config.symbols[1]
 
         near_df = data.get(near_sym)
         far_df = data.get(far_sym)
@@ -96,18 +92,18 @@ class CalendarSpreadStrategy(Strategy):
             [near_close, far_close], axis=1, keys=["near", "far"]
         ).dropna()
 
-        if len(aligned) < self.lookback + 5:
+        if len(aligned) < self.config.lookback + 5:
             return signals
 
         # Compute spread
-        if self.use_log_spread:
+        if self.config.use_log_spread:
             spread = np.log(aligned["near"] / aligned["far"])
         else:
             spread = aligned["near"] - aligned["far"]
 
         # Rolling z-score of spread
-        spread_mean = spread.rolling(self.lookback).mean()
-        spread_std = spread.rolling(self.lookback).std()
+        spread_mean = spread.rolling(self.config.lookback).mean()
+        spread_std = spread.rolling(self.config.lookback).std()
 
         # Avoid division by zero
         current_std = spread_std.iloc[-1]
@@ -119,10 +115,9 @@ class CalendarSpreadStrategy(Strategy):
         # Determine term structure state
         current_spread = spread.iloc[-1]
         is_contango = current_spread < 0  # far > near
-        is_backwardation = current_spread > 0  # near > far
 
         # Volatility-based position scaling
-        if self.vol_scale and current_std > 0:
+        if self.config.vol_scale and current_std > 0:
             # Inverse vol scaling: lower vol = larger position
             median_std = spread_std.median()
             if median_std > 0 and not np.isnan(median_std):
@@ -132,101 +127,123 @@ class CalendarSpreadStrategy(Strategy):
         else:
             vol_scalar = 1.0
 
-        strength = float(np.clip(abs(current_z) / (self.entry_z * 2), 0.0, 1.0))
+        strength = float(np.clip(abs(current_z) / (self.config.entry_z * 2), 0.0, 1.0))
 
-        if current_z > self.entry_z:
+        if current_z > self.config.entry_z:
             # Spread is too wide relative to history -> expect mean reversion
             # Short near, long far
-            signals.append(Signal(
-                timestamp=now,
-                symbol=near_sym,
-                signal_type=SignalType.SHORT,
-                strength=strength * vol_scalar,
-                target_weight=-0.5 * vol_scalar,
-                metadata={
-                    "spread_z_score": float(current_z),
-                    "spread_value": float(current_spread),
-                    "spread_mean": float(spread_mean.iloc[-1]),
-                    "spread_std": float(current_std),
-                    "term_structure": "contango" if is_contango else "backwardation",
-                    "leg": "short_near",
-                    "strategy_section": "10.2",
-                },
-                legs=[
-                    SignalLeg(symbol=near_sym, signal_type=SignalType.SHORT, ratio=1.0),
-                    SignalLeg(symbol=far_sym, signal_type=SignalType.LONG, ratio=1.0),
-                ],
-            ))
-            signals.append(Signal(
-                timestamp=now,
-                symbol=far_sym,
-                signal_type=SignalType.LONG,
-                strength=strength * vol_scalar,
-                target_weight=0.5 * vol_scalar,
-                metadata={
-                    "spread_z_score": float(current_z),
-                    "leg": "long_far",
-                    "strategy_section": "10.2",
-                },
-            ))
-
-        elif current_z < -self.entry_z:
-            # Spread is too narrow / inverted -> expect mean reversion
-            # Long near, short far
-            signals.append(Signal(
-                timestamp=now,
-                symbol=near_sym,
-                signal_type=SignalType.LONG,
-                strength=strength * vol_scalar,
-                target_weight=0.5 * vol_scalar,
-                metadata={
-                    "spread_z_score": float(current_z),
-                    "spread_value": float(current_spread),
-                    "spread_mean": float(spread_mean.iloc[-1]),
-                    "spread_std": float(current_std),
-                    "term_structure": "contango" if is_contango else "backwardation",
-                    "leg": "long_near",
-                    "strategy_section": "10.2",
-                },
-                legs=[
-                    SignalLeg(symbol=near_sym, signal_type=SignalType.LONG, ratio=1.0),
-                    SignalLeg(symbol=far_sym, signal_type=SignalType.SHORT, ratio=1.0),
-                ],
-            ))
-            signals.append(Signal(
-                timestamp=now,
-                symbol=far_sym,
-                signal_type=SignalType.SHORT,
-                strength=strength * vol_scalar,
-                target_weight=-0.5 * vol_scalar,
-                metadata={
-                    "spread_z_score": float(current_z),
-                    "leg": "short_far",
-                    "strategy_section": "10.2",
-                },
-            ))
-
-        elif abs(current_z) < self.exit_z:
-            # Spread has reverted: exit any existing position
-            for sym in [near_sym, far_sym]:
-                signals.append(Signal(
+            signals.append(
+                Signal(
                     timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.EXIT,
-                    strength=0.0,
-                    target_weight=0.0,
+                    symbol=near_sym,
+                    signal_type=SignalType.SHORT,
+                    strength=strength * vol_scalar,
+                    target_weight=-0.5 * vol_scalar,
                     metadata={
                         "spread_z_score": float(current_z),
-                        "exit_reason": "mean_reversion_complete",
+                        "spread_value": float(current_spread),
+                        "spread_mean": float(spread_mean.iloc[-1]),
+                        "spread_std": float(current_std),
+                        "term_structure": "contango"
+                        if is_contango
+                        else "backwardation",
+                        "leg": "short_near",
                         "strategy_section": "10.2",
                     },
-                ))
+                    legs=[
+                        SignalLeg(
+                            symbol=near_sym, signal_type=SignalType.SHORT, ratio=1.0
+                        ),
+                        SignalLeg(
+                            symbol=far_sym, signal_type=SignalType.LONG, ratio=1.0
+                        ),
+                    ],
+                )
+            )
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=far_sym,
+                    signal_type=SignalType.LONG,
+                    strength=strength * vol_scalar,
+                    target_weight=0.5 * vol_scalar,
+                    metadata={
+                        "spread_z_score": float(current_z),
+                        "leg": "long_far",
+                        "strategy_section": "10.2",
+                    },
+                )
+            )
+
+        elif current_z < -self.config.entry_z:
+            # Spread is too narrow / inverted -> expect mean reversion
+            # Long near, short far
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=near_sym,
+                    signal_type=SignalType.LONG,
+                    strength=strength * vol_scalar,
+                    target_weight=0.5 * vol_scalar,
+                    metadata={
+                        "spread_z_score": float(current_z),
+                        "spread_value": float(current_spread),
+                        "spread_mean": float(spread_mean.iloc[-1]),
+                        "spread_std": float(current_std),
+                        "term_structure": "contango"
+                        if is_contango
+                        else "backwardation",
+                        "leg": "long_near",
+                        "strategy_section": "10.2",
+                    },
+                    legs=[
+                        SignalLeg(
+                            symbol=near_sym, signal_type=SignalType.LONG, ratio=1.0
+                        ),
+                        SignalLeg(
+                            symbol=far_sym, signal_type=SignalType.SHORT, ratio=1.0
+                        ),
+                    ],
+                )
+            )
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=far_sym,
+                    signal_type=SignalType.SHORT,
+                    strength=strength * vol_scalar,
+                    target_weight=-0.5 * vol_scalar,
+                    metadata={
+                        "spread_z_score": float(current_z),
+                        "leg": "short_far",
+                        "strategy_section": "10.2",
+                    },
+                )
+            )
+
+        elif abs(current_z) < self.config.exit_z:
+            # Spread has reverted: exit any existing position
+            for sym in [near_sym, far_sym]:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.EXIT,
+                        strength=0.0,
+                        target_weight=0.0,
+                        metadata={
+                            "spread_z_score": float(current_z),
+                            "exit_reason": "mean_reversion_complete",
+                            "strategy_section": "10.2",
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 30,
+            lookback_days=self.config.lookback + 30,
         )

@@ -5,20 +5,25 @@ Implements:
   target and short the acquirer (risk arbitrage / merger arbitrage).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import Deal
 from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class MergerArbStrategy(Strategy):
+class MergerArbStrategyConfig(Config):
+    symbols: list[str]
+    min_spread_pct: float = 0.04
+    max_days_to_close: int = 365
+
+
+class MergerArbStrategy(Strategy[MergerArbStrategyConfig]):
     """Merger arbitrage / risk arbitrage (Section 3.16).
 
     After an M&A announcement where acquirer A offers to buy target T at price
@@ -52,20 +57,13 @@ class MergerArbStrategy(Strategy):
     name: str = "Merger Arbitrage (3.16)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "min_spread_pct": 0.04,
-            "max_days_to_close": 365,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        deals: list[dict] | None = kwargs.get("deals")
+        deals: list[Deal] | None = kwargs.get("deals")
         if not deals:
             # Without deal announcements we cannot generate signals.
             # Attempt heuristic detection: look for large volume spikes
@@ -73,27 +71,22 @@ class MergerArbStrategy(Strategy):
             deals = self._detect_deals_heuristic(data)
 
         for deal in deals:
-            target = deal.get("target", "")
-            acquirer = deal.get("acquirer", "")
-            deal_type = deal.get("deal_type", "cash")
-            offer_price = deal.get("offer_price", 0.0)
-            exchange_ratio = deal.get("exchange_ratio")
-            deal_prob = deal.get("deal_probability", 0.85)
-            expected_close = deal.get("expected_close_date")
+            target = deal.target
+            acquirer = deal.acquirer
+            deal_type = deal.deal_type
+            offer_price = deal.offer_price
+            exchange_ratio = deal.exchange_ratio
+            deal_prob = deal.deal_probability
+            expected_close = deal.expected_close_date
 
             # Days to close
             if expected_close:
-                if isinstance(expected_close, str):
-                    try:
-                        expected_close = datetime.fromisoformat(expected_close)
-                    except ValueError:
-                        expected_close = None
-                if expected_close:
-                    days_to_close = (expected_close - now).days
-                    if days_to_close <= 0 or days_to_close > self.max_days_to_close:
-                        continue
-                else:
-                    days_to_close = 90  # default assumption
+                days_to_close = (expected_close - now).days
+                if (
+                    days_to_close <= 0
+                    or days_to_close > self.config.max_days_to_close
+                ):
+                    continue
             else:
                 days_to_close = 90
 
@@ -129,53 +122,59 @@ class MergerArbStrategy(Strategy):
             # Risk-adjusted: multiply by deal probability
             expected_return = annualized_spread * deal_prob
 
-            if expected_return < self.min_spread_pct:
+            if expected_return < self.config.min_spread_pct:
                 continue
 
             strength = min(expected_return / 0.20, 1.0)  # 20% annualized = strength 1
 
             if deal_type == "cash":
                 # Long target only
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=target,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    take_profit=offer_price,
-                    metadata={
-                        "deal_type": deal_type,
-                        "offer_price": offer_price,
-                        "spread_pct": spread_pct,
-                        "annualized_spread": annualized_spread,
-                        "deal_probability": deal_prob,
-                        "days_to_close": days_to_close,
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=target,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        take_profit=offer_price,
+                        metadata={
+                            "deal_type": deal_type,
+                            "offer_price": offer_price,
+                            "spread_pct": spread_pct,
+                            "annualized_spread": annualized_spread,
+                            "deal_probability": deal_prob,
+                            "days_to_close": days_to_close,
+                        },
+                    )
+                )
             else:
                 # Long target, short acquirer
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=target,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    metadata={
-                        "deal_type": deal_type,
-                        "exchange_ratio": exchange_ratio,
-                        "spread_pct": spread_pct,
-                        "annualized_spread": annualized_spread,
-                        "deal_probability": deal_prob,
-                        "days_to_close": days_to_close,
-                        "acquirer": acquirer,
-                    },
-                    legs=[
-                        SignalLeg(symbol=target, signal_type=SignalType.LONG, ratio=1.0),
-                        SignalLeg(
-                            symbol=acquirer,
-                            signal_type=SignalType.SHORT,
-                            ratio=abs(exchange_ratio) if exchange_ratio else 1.0,
-                        ),
-                    ],
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=target,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        metadata={
+                            "deal_type": deal_type,
+                            "exchange_ratio": exchange_ratio,
+                            "spread_pct": spread_pct,
+                            "annualized_spread": annualized_spread,
+                            "deal_probability": deal_prob,
+                            "days_to_close": days_to_close,
+                            "acquirer": acquirer,
+                        },
+                        legs=[
+                            SignalLeg(
+                                symbol=target, signal_type=SignalType.LONG, ratio=1.0
+                            ),
+                            SignalLeg(
+                                symbol=acquirer,
+                                signal_type=SignalType.SHORT,
+                                ratio=abs(exchange_ratio) if exchange_ratio else 1.0,
+                            ),
+                        ],
+                    )
+                )
 
         return signals
 
@@ -183,16 +182,16 @@ class MergerArbStrategy(Strategy):
     # Heuristic deal detection (fallback)
     # ------------------------------------------------------------------
 
-    def _detect_deals_heuristic(self, data: dict[str, pd.DataFrame]) -> list[dict]:
+    def _detect_deals_heuristic(self, data: dict[str, pd.DataFrame]) -> list[Deal]:
         """Attempt to detect potential M&A events from price/volume patterns.
 
         This is a rough heuristic: a stock that gapped up >10% on >3x average
         volume may be a takeover target.  Without additional data we cannot
         identify the acquirer, so we produce cash-deal-like signals only.
         """
-        detected: list[dict] = []
+        detected: list[Deal] = []
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
             if df is None or len(df) < 60:
                 continue
@@ -215,22 +214,22 @@ class MergerArbStrategy(Strategy):
                     # Assume offer is ~5% above the jump price
                     offer_est = jump_price * 1.05
                     if offer_est > current_price:
-                        detected.append({
-                            "target": symbol,
-                            "acquirer": "",
-                            "deal_type": "cash",
-                            "offer_price": offer_est,
-                            "exchange_ratio": None,
-                            "deal_probability": 0.70,
-                            "expected_close_date": None,
-                        })
+                        detected.append(
+                            Deal(
+                                target=symbol,
+                                acquirer="",
+                                deal_type="cash",
+                                offer_price=offer_est,
+                                deal_probability=0.70,
+                            )
+                        )
                     break
 
         return detected
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=90,
         )

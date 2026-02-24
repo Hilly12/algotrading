@@ -10,20 +10,28 @@ Inflation expectations can be measured by:
 - Survey-based expectations (e.g., Michigan consumer survey).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import InflationData
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class MacroInflationHedgeStrategy(Strategy):
+class MacroInflationHedgeStrategyConfig(Config):
+    symbols: list[str]
+    asset_categories: dict[str, str] = {}
+    breakeven_threshold: float = 0.025
+    cpi_momentum_threshold: float = 0.002
+    max_tilt: float = 1.5
+
+
+class MacroInflationHedgeStrategy(Strategy[MacroInflationHedgeStrategyConfig]):
     """Global Macro Inflation Hedge (Section 19.3).
 
     The strategy dynamically allocates across inflation-sensitive assets
@@ -65,51 +73,40 @@ class MacroInflationHedgeStrategy(Strategy):
 
     name: str = "Macro Inflation Hedge (19.3)"
     asset_classes: list[AssetClass] = [
-        AssetClass.BOND, AssetClass.COMMODITY, AssetClass.ETF,
+        AssetClass.BOND,
+        AssetClass.COMMODITY,
+        AssetClass.ETF,
     ]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "asset_categories": {},
-            "breakeven_threshold": 0.025,
-            "cpi_momentum_threshold": 0.002,
-            "max_tilt": 1.5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def _compute_inflation_score(self, inflation_data: dict) -> float:
+    def _compute_inflation_score(self, inflation_data: InflationData) -> float:
         """Compute an inflation regime score from -1 (deflationary) to +1 (inflationary)."""
         components: list[float] = []
 
-        breakeven = inflation_data.get("breakeven_rate")
-        if breakeven is not None:
+        if inflation_data.breakeven_rate is not None:
             # Normalize around 2% target
-            components.append((breakeven - 0.02) / 0.02)
+            components.append((inflation_data.breakeven_rate - 0.02) / 0.02)
 
-        breakeven_change = inflation_data.get("breakeven_change")
-        if breakeven_change is not None:
-            components.append(breakeven_change / 0.005)
+        if inflation_data.breakeven_change is not None:
+            components.append(inflation_data.breakeven_change / 0.005)
 
-        cpi_yoy = inflation_data.get("cpi_yoy")
-        if cpi_yoy is not None:
-            components.append((cpi_yoy - 0.02) / 0.03)
+        if inflation_data.cpi_yoy is not None:
+            components.append((inflation_data.cpi_yoy - 0.02) / 0.03)
 
-        cpi_momentum = inflation_data.get("cpi_momentum")
-        if cpi_momentum is not None:
-            components.append(cpi_momentum / 0.005)
+        if inflation_data.cpi_momentum is not None:
+            components.append(inflation_data.cpi_momentum / 0.005)
 
         if not components:
             return 0.0
 
         return float(np.clip(np.mean(components), -1.0, 1.0))
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        inflation_data: dict[str, Any] | None = kwargs.get("inflation_data")
+        inflation_data: InflationData | None = kwargs.get("inflation_data")
 
         # Compute inflation score
         if inflation_data:
@@ -117,7 +114,7 @@ class MacroInflationHedgeStrategy(Strategy):
         else:
             # Fallback: estimate from price momentum of inflation-sensitive assets
             rets: list[float] = []
-            for symbol in self.symbols:
+            for symbol in self.config.symbols:
                 df = data.get(symbol)
                 if df is not None and len(df) >= 63:
                     ret = df["Close"].iloc[-1] / df["Close"].iloc[-63] - 1.0
@@ -136,10 +133,12 @@ class MacroInflationHedgeStrategy(Strategy):
 
         # Compute weights
         raw_weights: dict[str, float] = {}
-        for symbol in self.symbols:
-            category = self.asset_categories.get(symbol, "commodity")
+        for symbol in self.config.symbols:
+            category = self.config.asset_categories.get(symbol, "commodity")
             tilt = category_tilts.get(category, 1.0)
-            tilt = float(np.clip(tilt, 1.0 / self.max_tilt, self.max_tilt))
+            tilt = float(
+                np.clip(tilt, 1.0 / self.config.max_tilt, self.config.max_tilt)
+            )
             raw_weights[symbol] = tilt
 
         # Normalize to sum to 1
@@ -148,6 +147,7 @@ class MacroInflationHedgeStrategy(Strategy):
             return signals
 
         for symbol, raw_w in raw_weights.items():
+            symbol = str(symbol)
             weight = raw_w / total
 
             # Signal direction based on inflation score
@@ -163,25 +163,29 @@ class MacroInflationHedgeStrategy(Strategy):
                 signal_type = SignalType.LONG
                 strength = 0.3
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=signal_type,
-                strength=strength,
-                target_weight=weight if signal_type == SignalType.LONG else -weight * 0.5,
-                metadata={
-                    "strategy": "inflation_hedge",
-                    "inflation_score": float(inflation_score),
-                    "category": self.asset_categories.get(symbol, "unknown"),
-                    "raw_tilt": float(raw_weights[symbol]),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=signal_type,
+                    strength=strength,
+                    target_weight=weight
+                    if signal_type == SignalType.LONG
+                    else -weight * 0.5,
+                    metadata={
+                        "strategy": "inflation_hedge",
+                        "inflation_score": float(inflation_score),
+                        "category": self.config.asset_categories.get(symbol, "unknown"),
+                        "raw_tilt": float(raw_weights[symbol]),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=252,
             extra={"inflation_data": True},

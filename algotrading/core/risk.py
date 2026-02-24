@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from .portfolio import Portfolio
 from .signal import Signal, SignalType
@@ -66,7 +66,9 @@ class RiskManager:
 
         return signal
 
-    def calculate_commission(self, quantity: float, price: float, is_option: bool = False) -> float:
+    def calculate_commission(
+        self, quantity: float, price: float, is_option: bool = False
+    ) -> float:
         if is_option:
             return abs(quantity) * self.limits.commission_per_contract
         return abs(quantity) * self.limits.commission_per_share

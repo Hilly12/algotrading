@@ -7,8 +7,6 @@ import logging
 from datetime import datetime
 from typing import Callable
 
-import pandas as pd
-
 from ..broker.base import Broker
 from ..broker.models import Order
 from ..core.portfolio import Portfolio
@@ -16,7 +14,7 @@ from ..core.position import Trade
 from ..core.risk import RiskLimits, RiskManager
 from ..core.signal import Signal, SignalType
 from ..core.strategy import Strategy
-from ..core.types import OrderType, Side, Timeframe
+from ..core.types import OrderType, Side
 from ..data.base import DataProvider
 
 logger = logging.getLogger(__name__)
@@ -129,7 +127,12 @@ class LiveTrader:
             if self.on_signal:
                 self.on_signal(validated)
 
-            logger.info("Signal: %s %s (strength=%.2f)", validated.signal_type.value, validated.symbol, validated.strength)
+            logger.info(
+                "Signal: %s %s (strength=%.2f)",
+                validated.signal_type.value,
+                validated.symbol,
+                validated.strength,
+            )
 
             if self.paper_mode:
                 logger.info("[PAPER] Would submit order for %s", validated.symbol)
@@ -139,14 +142,21 @@ class LiveTrader:
             orders = self._signal_to_orders(validated, current_prices)
             for order in orders:
                 order_id = self.broker.submit_order(order)
-                logger.info("Order submitted: %s %s %s qty=%.2f (id=%s)",
-                            order.side.value, order.symbol, order.order_type.value,
-                            order.quantity, order_id)
+                logger.info(
+                    "Order submitted: %s %s %s qty=%.2f (id=%s)",
+                    order.side.value,
+                    order.symbol,
+                    order.order_type.value,
+                    order.quantity,
+                    order_id,
+                )
 
         # Record equity
         self.portfolio.record_equity(now, current_prices)
 
-    def _signal_to_orders(self, signal: Signal, current_prices: dict[str, float]) -> list[Order]:
+    def _signal_to_orders(
+        self, signal: Signal, current_prices: dict[str, float]
+    ) -> list[Order]:
         """Convert signal to orders — same logic as backtester."""
         orders: list[Order] = []
         price = current_prices.get(signal.symbol, 0)
@@ -169,7 +179,11 @@ class LiveTrader:
             )
             orders.append(order)
 
-        elif signal.signal_type in (SignalType.EXIT, SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
+        elif signal.signal_type in (
+            SignalType.EXIT,
+            SignalType.EXIT_LONG,
+            SignalType.EXIT_SHORT,
+        ):
             pos = self.portfolio.get_position(signal.symbol)
             if pos is not None:
                 side = Side.SELL if pos.is_long else Side.BUY

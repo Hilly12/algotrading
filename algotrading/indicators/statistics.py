@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 
 def cointegration_test(series1: pd.Series, series2: pd.Series) -> dict:
@@ -16,7 +17,13 @@ def cointegration_test(series1: pd.Series, series2: pd.Series) -> dict:
 
     aligned = pd.concat([series1, series2], axis=1).dropna()
     if len(aligned) < 30:
-        return {"test_statistic": 0, "p_value": 1.0, "is_cointegrated": False, "hedge_ratio": 0, "spread": pd.Series(dtype=float)}
+        return {
+            "test_statistic": 0,
+            "p_value": 1.0,
+            "is_cointegrated": False,
+            "hedge_ratio": 0,
+            "spread": pd.Series(dtype=float),
+        }
 
     s1 = aligned.iloc[:, 0]
     s2 = aligned.iloc[:, 1]
@@ -74,7 +81,10 @@ def hurst_exponent(series: pd.Series, max_lag: int = 100) -> float:
     return float(H)
 
 
-def correlation_matrix(returns: pd.DataFrame, method: str = "pearson") -> pd.DataFrame:
+def correlation_matrix(
+    returns: pd.DataFrame,
+    method: Literal["pearson", "kendall", "spearman"] = "pearson",
+) -> pd.DataFrame:
     """Compute correlation matrix for asset returns."""
     return returns.corr(method=method)
 
@@ -94,7 +104,12 @@ def zscore(series: pd.Series, window: int | None = None) -> pd.Series:
     else:
         mean = series.mean()
         std = series.std()
-    return (series - mean) / std if std is not None and (isinstance(std, float) and std > 0 or isinstance(std, pd.Series)) else series * 0
+    return (
+        (series - mean) / std
+        if std is not None
+        and (isinstance(std, float) and std > 0 or isinstance(std, pd.Series))
+        else series * 0
+    )
 
 
 def rank_percentile(series: pd.Series) -> pd.Series:
@@ -116,6 +131,8 @@ def find_cointegrated_pairs(
         for j in range(i + 1, len(symbols)):
             result = cointegration_test(prices[symbols[i]], prices[symbols[j]])
             if result["p_value"] < p_value_threshold:
-                pairs.append((symbols[i], symbols[j], result["p_value"], result["hedge_ratio"]))
+                pairs.append(
+                    (symbols[i], symbols[j], result["p_value"], result["hedge_ratio"])
+                )
 
     return sorted(pairs, key=lambda x: x[2])

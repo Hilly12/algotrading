@@ -7,20 +7,28 @@ window of historical data and produces probabilistic predictions used to
 generate trading signals.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class ANNCryptoStrategy(Strategy):
+class ANNCryptoStrategyConfig(Config):
+    symbols: list[str]
+    train_window: int = 252
+    retrain_interval: int = 21
+    hidden_layers: tuple[int, ...] = (64, 32)
+    probability_threshold: float = 0.55
+    max_iter: int = 500
+
+
+class ANNCryptoStrategy(Strategy[ANNCryptoStrategyConfig]):
     """ANN Crypto Strategy (Section 18.2).
 
     Features engineered from OHLCV data:
@@ -51,17 +59,8 @@ class ANNCryptoStrategy(Strategy):
     name: str = "ANN Crypto (18.2)"
     asset_classes: list[AssetClass] = [AssetClass.CRYPTO]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "train_window": 252,
-            "retrain_interval": 21,
-            "hidden_layers": (64, 32),
-            "probability_threshold": 0.55,
-            "max_iter": 500,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
+    def __init__(self, config: ANNCryptoStrategyConfig) -> None:
+        super().__init__(config)
         self._models: dict[str, Any] = {}
         self._call_count = 0
 
@@ -126,8 +125,8 @@ class ANNCryptoStrategy(Strategy):
         y = combined["target"].values
 
         # Use the last train_window rows for training
-        X_train = X[-self.train_window:]
-        y_train = y[-self.train_window:]
+        X_train = X[-self.config.train_window :]
+        y_train = y[-self.config.train_window :]
 
         if len(X_train) < 50:
             return None
@@ -136,30 +135,36 @@ class ANNCryptoStrategy(Strategy):
         X_scaled = scaler.fit_transform(X_train)
 
         model = MLPClassifier(
-            hidden_layer_sizes=self.hidden_layers,
-            max_iter=self.max_iter,
+            hidden_layer_sizes=self.config.hidden_layers,
+            max_iter=self.config.max_iter,
             random_state=42,
             early_stopping=True,
             validation_fraction=0.15,
         )
         model.fit(X_scaled, y_train)
 
-        return {"model": model, "scaler": scaler, "feature_names": list(features.columns)}
+        return {
+            "model": model,
+            "scaler": scaler,
+            "feature_names": list(features.columns),
+        }
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
         self._call_count += 1
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.train_window + 30:
+            if df is None or len(df) < self.config.train_window + 30:
                 continue
 
             # Retrain periodically
             need_retrain = (
                 symbol not in self._models
-                or self._call_count % self.retrain_interval == 0
+                or self._call_count % self.config.retrain_interval == 0
             )
             if need_retrain:
                 result = self._train_model(df)
@@ -197,38 +202,42 @@ class ANNCryptoStrategy(Strategy):
             prob_up = float(prob[1]) if len(prob) > 1 else float(prob[0])
             prob_down = 1.0 - prob_up
 
-            if prob_up > self.probability_threshold:
+            if prob_up > self.config.probability_threshold:
                 strength = float((prob_up - 0.5) / 0.5)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    metadata={
-                        "strategy": "ann_crypto",
-                        "probability_up": prob_up,
-                        "probability_down": prob_down,
-                    },
-                ))
-            elif prob_down > self.probability_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        metadata={
+                            "strategy": "ann_crypto",
+                            "probability_up": prob_up,
+                            "probability_down": prob_down,
+                        },
+                    )
+                )
+            elif prob_down > self.config.probability_threshold:
                 strength = float((prob_down - 0.5) / 0.5)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    metadata={
-                        "strategy": "ann_crypto",
-                        "probability_up": prob_up,
-                        "probability_down": prob_down,
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        metadata={
+                            "strategy": "ann_crypto",
+                            "probability_up": prob_up,
+                            "probability_down": prob_down,
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.train_window + 60,
+            lookback_days=self.config.train_window + 60,
         )

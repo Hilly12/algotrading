@@ -9,25 +9,33 @@ Implements:
   quality factors with configurable weights to construct a portfolio.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import FundamentalData
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 from algotrading.indicators.volatility import historical_volatility, realized_volatility
-
 
 # ---------------------------------------------------------------------------
 # Section 3.4 -- Low-Volatility Anomaly
 # ---------------------------------------------------------------------------
 
-class LowVolatilityStrategy(Strategy):
+
+class LowVolatilityStrategyConfig(Config):
+    symbols: list[str]
+    vol_window: int = 60
+    long_pct: float = 0.2
+    short_pct: float = 0.8
+    vol_type: str = "historical"
+
+
+class LowVolatilityStrategy(Strategy[LowVolatilityStrategyConfig]):
     """Low-volatility anomaly strategy (Section 3.4).
 
     Historically, low-volatility stocks have earned higher risk-adjusted
@@ -52,32 +60,23 @@ class LowVolatilityStrategy(Strategy):
     name: str = "Low Volatility Anomaly (3.4)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "vol_window": 60,
-            "long_pct": 0.2,
-            "short_pct": 0.8,
-            "vol_type": "historical",
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         vol_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.vol_window + 10:
+            if df is None or len(df) < self.config.vol_window + 10:
                 continue
             close = df["Close"]
-            if self.vol_type == "realized":
-                vol = realized_volatility(close, self.vol_window)
+            if self.config.vol_type == "realized":
+                vol = realized_volatility(close, self.config.vol_window)
             else:
-                vol = historical_volatility(close, self.vol_window)
+                vol = historical_volatility(close, self.config.vol_window)
 
             if vol.dropna().empty:
                 continue
@@ -90,44 +89,55 @@ class LowVolatilityStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         # Low vol => long (bottom quintile by rank, i.e. rank <= long_pct)
-        n_long = max(1, int((ranks <= self.long_pct).sum()))
-        n_short = max(1, int((ranks >= self.short_pct).sum()))
+        n_long = max(1, int((ranks <= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks >= self.config.short_pct).sum()))
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank <= self.long_pct:
+            symbol = str(symbol)
+            if pct_rank <= self.config.long_pct:
                 # Low vol => long
-                strength = float(1.0 - pct_rank / self.long_pct)
+                strength = float(1.0 - pct_rank / self.config.long_pct)
                 weight = 1.0 / n_long
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"volatility": float(scores[symbol]),
-                              "vol_rank": float(pct_rank)},
-                ))
-            elif pct_rank >= self.short_pct:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "volatility": float(scores[symbol]),
+                            "vol_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank >= self.config.short_pct:
                 # High vol => short
-                strength = float((pct_rank - self.short_pct) / (1.0 - self.short_pct))
+                strength = float(
+                    (pct_rank - self.config.short_pct) / (1.0 - self.config.short_pct)
+                )
                 weight = -1.0 / n_short
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"volatility": float(scores[symbol]),
-                              "vol_rank": float(pct_rank)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "volatility": float(scores[symbol]),
+                            "vol_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.vol_window + 30,
+            lookback_days=self.config.vol_window + 30,
         )
 
 
@@ -135,7 +145,15 @@ class LowVolatilityStrategy(Strategy):
 # Section 3.5 -- Implied Volatility Strategy
 # ---------------------------------------------------------------------------
 
-class ImpliedVolStrategy(Strategy):
+
+class ImpliedVolStrategyConfig(Config):
+    symbols: list[str]
+    hv_window: int = 30
+    long_pct: float = 0.2
+    short_pct: float = 0.8
+
+
+class ImpliedVolStrategy(Strategy[ImpliedVolStrategyConfig]):
     """Implied vs. historical volatility strategy (Section 3.5).
 
     Stocks where implied volatility (IV) is low relative to historical
@@ -163,17 +181,9 @@ class ImpliedVolStrategy(Strategy):
     name: str = "Implied Vol (3.5)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "hv_window": 30,
-            "long_pct": 0.2,
-            "short_pct": 0.8,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -185,7 +195,11 @@ class ImpliedVolStrategy(Strategy):
             implied_vols = {}
             for sym, chain in option_chains.items():
                 # Average IV of near-the-money options
-                ivs = [q.implied_vol for q in chain.quotes if q.implied_vol and q.implied_vol > 0]
+                ivs = [
+                    q.implied_vol
+                    for q in chain.quotes
+                    if q.implied_vol and q.implied_vol > 0
+                ]
                 if ivs:
                     implied_vols[sym] = float(np.mean(ivs))
 
@@ -194,14 +208,14 @@ class ImpliedVolStrategy(Strategy):
 
         iv_hv_ratios: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             if symbol not in implied_vols:
                 continue
             df = data.get(symbol)
-            if df is None or len(df) < self.hv_window + 10:
+            if df is None or len(df) < self.config.hv_window + 10:
                 continue
 
-            hv = historical_volatility(df["Close"], self.hv_window)
+            hv = historical_volatility(df["Close"], self.config.hv_window)
             if hv.dropna().empty:
                 continue
             current_hv = float(hv.iloc[-1])
@@ -217,44 +231,55 @@ class ImpliedVolStrategy(Strategy):
         scores = pd.Series(iv_hv_ratios)
         ranks = scores.rank(pct=True)
 
-        n_long = max(1, int((ranks <= self.long_pct).sum()))
-        n_short = max(1, int((ranks >= self.short_pct).sum()))
+        n_long = max(1, int((ranks <= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks >= self.config.short_pct).sum()))
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank <= self.long_pct:
+            symbol = str(symbol)
+            if pct_rank <= self.config.long_pct:
                 # Low IV/HV => long (options cheap, stock undervalued vol)
-                strength = float(1.0 - pct_rank / self.long_pct)
+                strength = float(1.0 - pct_rank / self.config.long_pct)
                 weight = 1.0 / n_long
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"iv_hv_ratio": float(scores[symbol]),
-                              "iv_hv_rank": float(pct_rank)},
-                ))
-            elif pct_rank >= self.short_pct:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "iv_hv_ratio": float(scores[symbol]),
+                            "iv_hv_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank >= self.config.short_pct:
                 # High IV/HV => short
-                strength = float((pct_rank - self.short_pct) / (1.0 - self.short_pct))
+                strength = float(
+                    (pct_rank - self.config.short_pct) / (1.0 - self.config.short_pct)
+                )
                 weight = -1.0 / n_short
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"iv_hv_ratio": float(scores[symbol]),
-                              "iv_hv_rank": float(pct_rank)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "iv_hv_ratio": float(scores[symbol]),
+                            "iv_hv_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.hv_window + 30,
+            lookback_days=self.config.hv_window + 30,
             need_options_chain=True,
         )
 
@@ -263,7 +288,23 @@ class ImpliedVolStrategy(Strategy):
 # Section 3.6 -- Multifactor Portfolio
 # ---------------------------------------------------------------------------
 
-class MultifactorPortfolioStrategy(Strategy):
+
+class MultifactorPortfolioStrategyConfig(Config):
+    symbols: list[str]
+    factor_weights: dict[str, float] = {
+        "momentum": 0.30,
+        "value": 0.25,
+        "quality": 0.20,
+        "low_vol": 0.25,
+    }
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    momentum_period: int = 252
+    momentum_skip: int = 21
+    vol_window: int = 60
+
+
+class MultifactorPortfolioStrategy(Strategy[MultifactorPortfolioStrategyConfig]):
     """Multifactor portfolio strategy (Section 3.6).
 
     Combine multiple factor scores -- momentum, value, quality (profitability),
@@ -298,37 +339,22 @@ class MultifactorPortfolioStrategy(Strategy):
     name: str = "Multifactor Portfolio (3.6)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "factor_weights": {
-                "momentum": 0.30,
-                "value": 0.25,
-                "quality": 0.20,
-                "low_vol": 0.25,
-            },
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "momentum_period": 252,
-            "momentum_skip": 21,
-            "vol_window": 60,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     # ------------------------------------------------------------------
     # Internal factor computation
     # ------------------------------------------------------------------
 
     def _compute_momentum(self, data: dict[str, pd.DataFrame]) -> dict[str, float]:
         scores: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             df = data.get(sym)
-            if df is None or len(df) < self.momentum_period + self.momentum_skip:
+            if (
+                df is None
+                or len(df) < self.config.momentum_period + self.config.momentum_skip
+            ):
                 continue
             close = df["Close"]
-            end = len(close) - self.momentum_skip
-            start = end - self.momentum_period
+            end = len(close) - self.config.momentum_skip
+            start = end - self.config.momentum_period
             if start < 0:
                 continue
             scores[sym] = float(close.iloc[end] / close.iloc[start] - 1.0)
@@ -337,14 +363,14 @@ class MultifactorPortfolioStrategy(Strategy):
     def _compute_value(
         self,
         data: dict[str, pd.DataFrame],
-        fundamentals: dict[str, dict] | None,
+        fundamentals: dict[str, FundamentalData] | None,
     ) -> dict[str, float]:
         scores: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             if fundamentals and sym in fundamentals:
                 fdata = fundamentals[sym]
-                bv = fdata.get("book_value", 0)
-                mcap = fdata.get("market_cap", 0)
+                bv = fdata.book_value
+                mcap = fdata.market_cap
                 if mcap > 0 and bv:
                     scores[sym] = bv / mcap
                     continue
@@ -359,14 +385,14 @@ class MultifactorPortfolioStrategy(Strategy):
     def _compute_quality(
         self,
         data: dict[str, pd.DataFrame],
-        fundamentals: dict[str, dict] | None,
+        fundamentals: dict[str, FundamentalData] | None,
     ) -> dict[str, float]:
         scores: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             if fundamentals and sym in fundamentals:
                 fdata = fundamentals[sym]
-                revenue = fdata.get("revenue", fdata.get("sales", 0))
-                total_assets = fdata.get("total_assets", 0)
+                revenue = fdata.revenue or fdata.sales
+                total_assets = fdata.total_assets
                 if total_assets > 0 and revenue:
                     scores[sym] = revenue / total_assets  # gross profitability proxy
                     continue
@@ -381,11 +407,11 @@ class MultifactorPortfolioStrategy(Strategy):
 
     def _compute_low_vol(self, data: dict[str, pd.DataFrame]) -> dict[str, float]:
         scores: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             df = data.get(sym)
-            if df is None or len(df) < self.vol_window + 10:
+            if df is None or len(df) < self.config.vol_window + 10:
                 continue
-            vol = historical_volatility(df["Close"], self.vol_window)
+            vol = historical_volatility(df["Close"], self.config.vol_window)
             if vol.dropna().empty:
                 continue
             v = float(vol.iloc[-1])
@@ -396,12 +422,16 @@ class MultifactorPortfolioStrategy(Strategy):
     # Signals
     # ------------------------------------------------------------------
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        fundamentals: dict[str, dict] | None = kwargs.get("fundamentals")
-        ext_factor_scores: dict[str, dict[str, float]] | None = kwargs.get("factor_scores")
+        fundamentals: dict[str, FundamentalData] | None = kwargs.get("fundamentals")
+        ext_factor_scores: dict[str, dict[str, float]] | None = kwargs.get(
+            "factor_scores"
+        )
 
         # Compute or retrieve factor scores
         factor_scores: dict[str, dict[str, float]] = {}
@@ -427,12 +457,12 @@ class MultifactorPortfolioStrategy(Strategy):
 
         # Weighted composite
         composite: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             score = 0.0
             total_w = 0.0
             for factor_name, ranks_series in factor_ranks.items():
                 if sym in ranks_series.index:
-                    w = self.factor_weights.get(factor_name, 0.0)
+                    w = self.config.factor_weights.get(factor_name, 0.0)
                     score += w * float(ranks_series[sym])
                     total_w += w
             if total_w > 0:
@@ -444,51 +474,67 @@ class MultifactorPortfolioStrategy(Strategy):
         comp_series = pd.Series(composite)
         final_ranks = comp_series.rank(pct=True)
 
-        n_long = max(1, int((final_ranks >= self.long_pct).sum()))
-        n_short = max(1, int((final_ranks <= self.short_pct).sum()))
+        n_long = max(1, int((final_ranks >= self.config.long_pct).sum()))
+        n_short = max(1, int((final_ranks <= self.config.short_pct).sum()))
 
         for sym, pct_rank in final_ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            sym = str(sym)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / n_long
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "composite_score": float(comp_series[sym]),
-                        "percentile_rank": float(pct_rank),
-                        "factor_ranks": {
-                            fn: float(fr[sym]) for fn, fr in factor_ranks.items() if sym in fr.index
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "composite_score": float(comp_series[sym]),
+                            "percentile_rank": float(pct_rank),
+                            "factor_ranks": {
+                                fn: float(fr[sym])
+                                for fn, fr in factor_ranks.items()
+                                if sym in fr.index
+                            },
                         },
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / n_short
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "composite_score": float(comp_series[sym]),
-                        "percentile_rank": float(pct_rank),
-                        "factor_ranks": {
-                            fn: float(fr[sym]) for fn, fr in factor_ranks.items() if sym in fr.index
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "composite_score": float(comp_series[sym]),
+                            "percentile_rank": float(pct_rank),
+                            "factor_ranks": {
+                                fn: float(fr[sym])
+                                for fn, fr in factor_ranks.items()
+                                if sym in fr.index
+                            },
                         },
-                    },
-                ))
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=max(self.momentum_period + self.momentum_skip, 252) + 30,
+            lookback_days=max(
+                self.config.momentum_period + self.config.momentum_skip, 252
+            )
+            + 30,
             need_fundamentals=True,
         )

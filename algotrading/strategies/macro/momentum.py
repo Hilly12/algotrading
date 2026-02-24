@@ -9,20 +9,33 @@ The strategy ranks countries/assets by the rate of change in their macro
 indicators and positions accordingly.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import MacroIndicators
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class MacroMomentumStrategy(Strategy):
+class MacroMomentumStrategyConfig(Config):
+    symbols: list[str]
+    indicator_weights: dict[str, float] = {
+        "gdp_growth": 0.25,
+        "pmi": 0.25,
+        "unemployment": 0.15,
+        "trade_balance": 0.15,
+        "industrial_production": 0.20,
+    }
+    formation_period: int = 6
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+
+
+class MacroMomentumStrategy(Strategy[MacroMomentumStrategyConfig]):
     """Fundamental Macro Momentum (Section 19.2).
 
     For each asset/country, compute a composite macro momentum score from
@@ -51,34 +64,20 @@ class MacroMomentumStrategy(Strategy):
 
     name: str = "Macro Momentum (19.2)"
     asset_classes: list[AssetClass] = [
-        AssetClass.BOND, AssetClass.FOREX, AssetClass.COMMODITY, AssetClass.ETF,
+        AssetClass.BOND,
+        AssetClass.FOREX,
+        AssetClass.COMMODITY,
+        AssetClass.ETF,
     ]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "indicator_weights": {
-                "gdp_growth": 0.25,
-                "pmi": 0.25,
-                "unemployment": 0.15,
-                "trade_balance": 0.15,
-                "industrial_production": 0.20,
-            },
-            "formation_period": 6,
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def _compute_macro_score(self, indicators: dict[str, Any]) -> float | None:
+    def _compute_macro_score(self, indicators: MacroIndicators) -> float | None:
         """Compute composite macro momentum score for a single asset/country."""
-        weights = self.indicator_weights
+        weights = self.config.indicator_weights
         score = 0.0
         total_weight = 0.0
 
         for indicator, weight in weights.items():
-            value = indicators.get(indicator)
+            value = getattr(indicators, indicator, None)
             if value is None:
                 continue
 
@@ -104,15 +103,17 @@ class MacroMomentumStrategy(Strategy):
 
         return score / total_weight
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        macro_data: dict[str, dict] | None = kwargs.get("macro_data")
+        macro_data: dict[str, MacroIndicators] | None = kwargs.get("macro_data")
         if not macro_data:
             # Fallback: use price momentum as proxy for macro momentum
             scores: dict[str, float] = {}
-            for symbol in self.symbols:
+            for symbol in self.config.symbols:
                 df = data.get(symbol)
                 if df is None or len(df) < 126:  # ~6 months
                     continue
@@ -125,8 +126,8 @@ class MacroMomentumStrategy(Strategy):
             macro_data_proxy = True
         else:
             scores = {}
-            for symbol in self.symbols:
-                indicators = macro_data.get(symbol, {})
+            for symbol in self.config.symbols:
+                indicators = macro_data.get(symbol, MacroIndicators())
                 s = self._compute_macro_score(indicators)
                 if s is not None:
                     scores[symbol] = s
@@ -138,48 +139,57 @@ class MacroMomentumStrategy(Strategy):
         score_series = pd.Series(scores)
         ranks = score_series.rank(pct=True)
 
-        n_long = int((ranks >= self.long_pct).sum())
-        n_short = int((ranks <= self.short_pct).sum())
+        n_long = int((ranks >= self.config.long_pct).sum())
+        n_short = int((ranks <= self.config.short_pct).sum())
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "macro_momentum",
-                        "macro_score": float(score_series[symbol]),
-                        "percentile_rank": float(pct_rank),
-                        "price_proxy": macro_data_proxy,
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "macro_momentum",
+                            "macro_score": float(score_series[symbol]),
+                            "percentile_rank": float(pct_rank),
+                            "price_proxy": macro_data_proxy,
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "macro_momentum",
-                        "macro_score": float(score_series[symbol]),
-                        "percentile_rank": float(pct_rank),
-                        "price_proxy": macro_data_proxy,
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "macro_momentum",
+                            "macro_score": float(score_series[symbol]),
+                            "percentile_rank": float(pct_rank),
+                            "price_proxy": macro_data_proxy,
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=252,
             extra={"macro_data": True},

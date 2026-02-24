@@ -19,21 +19,29 @@ Proxy logic:
 - Falling open interest -> hedges are being unwound -> weaker signal.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.statistics import rank_percentile
 
 
-class HedgingPressureStrategy(Strategy):
+class HedgingPressureStrategyConfig(Config):
+    symbols: list[str]
+    oi_lookback: int = 20
+    price_lookback: int = 20
+    smoothing: int = 5
+    long_pct: float = 0.7
+    short_pct: float = 0.3
+    use_cot: bool = True
+
+
+class HedgingPressureStrategy(Strategy[HedgingPressureStrategyConfig]):
     """Hedging pressure strategy (Section 9.2).
 
     When COT data is available (passed via kwargs), the strategy computes:
@@ -70,19 +78,6 @@ class HedgingPressureStrategy(Strategy):
     name: str = "Hedging Pressure (9.2)"
     asset_classes: list[AssetClass] = [AssetClass.COMMODITY]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "oi_lookback": 20,
-            "price_lookback": 20,
-            "smoothing": 5,
-            "long_pct": 0.7,
-            "short_pct": 0.3,
-            "use_cot": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_cot_pressure(self, cot_df: pd.DataFrame) -> float | None:
         """Compute hedging pressure from COT data.
 
@@ -92,7 +87,7 @@ class HedgingPressureStrategy(Strategy):
         if not required_cols.issubset(cot_df.columns):
             return None
 
-        if len(cot_df) < self.smoothing:
+        if len(cot_df) < self.config.smoothing:
             return None
 
         # Net hedging pressure: positive = producers net short = bullish
@@ -108,7 +103,7 @@ class HedgingPressureStrategy(Strategy):
             normalized = net_pressure / rolling_max.where(rolling_max > 0, np.nan)
 
         # Smooth
-        smoothed = normalized.rolling(self.smoothing).mean()
+        smoothed = normalized.rolling(self.config.smoothing).mean()
         val = smoothed.iloc[-1]
         return float(val) if not np.isnan(val) else None
 
@@ -120,18 +115,32 @@ class HedgingPressureStrategy(Strategy):
         else:
             oi_proxy = df.get("OI", df["Volume"])
 
-        if len(df) < max(self.oi_lookback, self.price_lookback) + self.smoothing:
+        if (
+            len(df)
+            < max(self.config.oi_lookback, self.config.price_lookback)
+            + self.config.smoothing
+        ):
             return None
 
         # Change in OI proxy over lookback
-        oi_change = oi_proxy.diff(self.oi_lookback)
+        oi_change = oi_proxy.diff(self.config.oi_lookback)
         # Price change over lookback
-        price_change = df["Close"].diff(self.price_lookback)
+        price_change = df["Close"].diff(self.config.price_lookback)
 
         # Proxy pressure: positive when OI rising and price falling
         # (producers adding short hedges)
-        oi_z = oi_change / oi_change.rolling(self.oi_lookback * 2, min_periods=self.oi_lookback).std()
-        price_z = price_change / price_change.rolling(self.price_lookback * 2, min_periods=self.price_lookback).std()
+        oi_z = (
+            oi_change
+            / oi_change.rolling(
+                self.config.oi_lookback * 2, min_periods=self.config.oi_lookback
+            ).std()
+        )
+        price_z = (
+            price_change
+            / price_change.rolling(
+                self.config.price_lookback * 2, min_periods=self.config.price_lookback
+            ).std()
+        )
 
         # Replace NaN/inf
         oi_z = oi_z.replace([np.inf, -np.inf], np.nan)
@@ -141,11 +150,13 @@ class HedgingPressureStrategy(Strategy):
         pressure = oi_z * (-price_z)
 
         # Smooth
-        smoothed = pressure.rolling(self.smoothing).mean()
+        smoothed = pressure.rolling(self.config.smoothing).mean()
         val = smoothed.iloc[-1]
         return float(val) if not np.isnan(val) else None
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -153,7 +164,7 @@ class HedgingPressureStrategy(Strategy):
 
         pressure_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
             if df is None:
                 continue
@@ -161,7 +172,7 @@ class HedgingPressureStrategy(Strategy):
             pressure = None
 
             # Try COT data first
-            if self.use_cot and cot_data and symbol in cot_data:
+            if self.config.use_cot and cot_data and symbol in cot_data:
                 pressure = self._compute_cot_pressure(cot_data[symbol])
 
             # Fallback to proxy
@@ -174,77 +185,95 @@ class HedgingPressureStrategy(Strategy):
         if len(pressure_scores) < 2:
             # Not enough data for cross-sectional ranking; generate single-asset signals
             for symbol, pressure in pressure_scores.items():
+                symbol = str(symbol)
                 if abs(pressure) < 0.5:
                     continue
                 signal_type = SignalType.LONG if pressure > 0 else SignalType.SHORT
                 strength = float(np.clip(abs(pressure) / 2.0, 0.0, 1.0))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=signal_type,
-                    strength=strength,
-                    target_weight=strength * (1.0 if pressure > 0 else -1.0),
-                    metadata={
-                        "hedging_pressure": pressure,
-                        "mode": "single_asset",
-                        "strategy_section": "9.2",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=signal_type,
+                        strength=strength,
+                        target_weight=strength * (1.0 if pressure > 0 else -1.0),
+                        metadata={
+                            "hedging_pressure": pressure,
+                            "mode": "single_asset",
+                            "strategy_section": "9.2",
+                        },
+                    )
+                )
             return signals
 
         # Cross-sectional ranking
         scores = pd.Series(pressure_scores)
         ranks = scores.rank(pct=True)
 
-        n_long = max(1, int((ranks >= self.long_pct).sum()))
-        n_short = max(1, int((ranks <= self.short_pct).sum()))
+        n_long = max(1, int((ranks >= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks <= self.config.short_pct).sum()))
 
         for symbol, pct_rank in ranks.items():
+            symbol = str(symbol)
             pressure = pressure_scores[symbol]
 
-            if pct_rank >= self.long_pct:
+            if pct_rank >= self.config.long_pct:
                 # High hedging pressure (producers net short) -> go LONG
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / n_long
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "hedging_pressure": pressure,
-                        "percentile_rank": float(pct_rank),
-                        "mode": "cot" if (cot_data and symbol in cot_data) else "proxy",
-                        "strategy_section": "9.2",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "hedging_pressure": pressure,
+                            "percentile_rank": float(pct_rank),
+                            "mode": "cot"
+                            if (cot_data and symbol in cot_data)
+                            else "proxy",
+                            "strategy_section": "9.2",
+                        },
+                    )
+                )
 
-            elif pct_rank <= self.short_pct:
+            elif pct_rank <= self.config.short_pct:
                 # Low hedging pressure (consumers net long) -> go SHORT
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / n_short
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "hedging_pressure": pressure,
-                        "percentile_rank": float(pct_rank),
-                        "mode": "cot" if (cot_data and symbol in cot_data) else "proxy",
-                        "strategy_section": "9.2",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "hedging_pressure": pressure,
+                            "percentile_rank": float(pct_rank),
+                            "mode": "cot"
+                            if (cot_data and symbol in cot_data)
+                            else "proxy",
+                            "strategy_section": "9.2",
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=max(self.oi_lookback, self.price_lookback) * 3 + self.smoothing + 30,
+            lookback_days=max(self.config.oi_lookback, self.config.price_lookback) * 3
+            + self.config.smoothing
+            + 30,
         )

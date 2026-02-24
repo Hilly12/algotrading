@@ -7,20 +7,35 @@ Implements:
   of income across jurisdictions (e.g., dividend withholding tax differentials).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from pydantic import computed_field
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo, DividendData
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class MunicipalBondTaxArbStrategy(Strategy):
+class MunicipalBondTaxArbStrategyConfig(Config):
+    muni_symbol: str = "MUB"
+    treasury_symbol: str = "TLT"
+    marginal_tax_rate: float = 0.37
+    lookback: int = 252
+    entry_z: float = 1.5
+    exit_z: float = 0.5
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.muni_symbol, self.treasury_symbol]
+
+
+class MunicipalBondTaxArbStrategy(Strategy[MunicipalBondTaxArbStrategyConfig]):
     """Municipal Bond Tax Arbitrage (Section 13.1).
 
     Compare the after-tax yield of taxable bonds to the tax-exempt yield
@@ -53,31 +68,20 @@ class MunicipalBondTaxArbStrategy(Strategy):
     name: str = "Municipal Bond Tax Arb (13.1)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "muni_symbol": symbols[0] if len(symbols) >= 2 else "MUB",
-            "treasury_symbol": symbols[1] if len(symbols) >= 2 else "TLT",
-            "marginal_tax_rate": 0.37,
-            "lookback": 252,
-            "entry_z": 1.5,
-            "exit_z": 0.5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        muni_df = data.get(self.muni_symbol)
-        tsy_df = data.get(self.treasury_symbol)
+        muni_df = data.get(self.config.muni_symbol)
+        tsy_df = data.get(self.config.treasury_symbol)
 
         if muni_df is None or tsy_df is None:
             return signals
 
         common = muni_df.index.intersection(tsy_df.index)
-        if len(common) < self.lookback:
+        if len(common) < self.config.lookback:
             return signals
 
         muni_close = muni_df["Close"].loc[common]
@@ -86,8 +90,8 @@ class MunicipalBondTaxArbStrategy(Strategy):
         # Muni ratio (price-based proxy: muni outperformance)
         ratio = muni_close / tsy_close
 
-        rolling_mean = ratio.rolling(self.lookback).mean()
-        rolling_std = ratio.rolling(self.lookback).std()
+        rolling_mean = ratio.rolling(self.config.lookback).mean()
+        rolling_std = ratio.rolling(self.config.lookback).std()
 
         current = ratio.iloc[-1]
         mean_val = rolling_mean.iloc[-1]
@@ -99,20 +103,22 @@ class MunicipalBondTaxArbStrategy(Strategy):
         z_score = (current - mean_val) / std_val
 
         # Also check with yield data if available
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         muni_yield = None
         tsy_yield = None
         if bond_info:
-            muni_yield = bond_info.get(self.muni_symbol, {}).get("yield")
-            tsy_yield = bond_info.get(self.treasury_symbol, {}).get("yield")
+            muni_info = bond_info.get(self.config.muni_symbol, BondInfo())
+            tsy_bond_info = bond_info.get(self.config.treasury_symbol, BondInfo())
+            muni_yield = muni_info.yield_ or None
+            tsy_yield = tsy_bond_info.yield_ or None
 
         tax_equiv_yield = None
-        if muni_yield is not None and self.marginal_tax_rate < 1.0:
-            tax_equiv_yield = muni_yield / (1.0 - self.marginal_tax_rate)
+        if muni_yield is not None and self.config.marginal_tax_rate < 1.0:
+            tax_equiv_yield = muni_yield / (1.0 - self.config.marginal_tax_rate)
 
-        if z_score < -self.entry_z:
+        if z_score < -self.config.entry_z:
             # Munis cheap (low ratio): long munis, short Treasuries
-            strength = float(min((abs(z_score) - self.entry_z) / 2.0, 1.0))
+            strength = float(min((abs(z_score) - self.config.entry_z) / 2.0, 1.0))
 
             # If we have yield data, enhance the signal
             if tax_equiv_yield is not None and tsy_yield is not None:
@@ -120,67 +126,99 @@ class MunicipalBondTaxArbStrategy(Strategy):
                     strength = min(strength + 0.2, 1.0)
 
             legs = [
-                SignalLeg(symbol=self.muni_symbol, signal_type=SignalType.LONG,
-                          ratio=1.0, metadata={"role": "long_muni"}),
-                SignalLeg(symbol=self.treasury_symbol, signal_type=SignalType.SHORT,
-                          ratio=1.0, metadata={"role": "short_treasury"}),
+                SignalLeg(
+                    symbol=self.config.muni_symbol,
+                    signal_type=SignalType.LONG,
+                    ratio=1.0,
+                    metadata={"role": "long_muni"},
+                ),
+                SignalLeg(
+                    symbol=self.config.treasury_symbol,
+                    signal_type=SignalType.SHORT,
+                    ratio=1.0,
+                    metadata={"role": "short_treasury"},
+                ),
             ]
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.muni_symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                legs=legs,
-                metadata={
-                    "strategy": "muni_tax_arb_long",
-                    "muni_ratio_z": float(z_score),
-                    "tax_equiv_yield": float(tax_equiv_yield) if tax_equiv_yield else None,
-                    "treasury_yield": float(tsy_yield) if tsy_yield else None,
-                    "tax_rate": self.marginal_tax_rate,
-                },
-            ))
-        elif z_score > self.entry_z:
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.muni_symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    legs=legs,
+                    metadata={
+                        "strategy": "muni_tax_arb_long",
+                        "muni_ratio_z": float(z_score),
+                        "tax_equiv_yield": float(tax_equiv_yield)
+                        if tax_equiv_yield
+                        else None,
+                        "treasury_yield": float(tsy_yield) if tsy_yield else None,
+                        "tax_rate": self.config.marginal_tax_rate,
+                    },
+                )
+            )
+        elif z_score > self.config.entry_z:
             # Munis rich: short munis, long Treasuries
-            strength = float(min((z_score - self.entry_z) / 2.0, 1.0))
+            strength = float(min((z_score - self.config.entry_z) / 2.0, 1.0))
             legs = [
-                SignalLeg(symbol=self.muni_symbol, signal_type=SignalType.SHORT,
-                          ratio=1.0, metadata={"role": "short_muni"}),
-                SignalLeg(symbol=self.treasury_symbol, signal_type=SignalType.LONG,
-                          ratio=1.0, metadata={"role": "long_treasury"}),
+                SignalLeg(
+                    symbol=self.config.muni_symbol,
+                    signal_type=SignalType.SHORT,
+                    ratio=1.0,
+                    metadata={"role": "short_muni"},
+                ),
+                SignalLeg(
+                    symbol=self.config.treasury_symbol,
+                    signal_type=SignalType.LONG,
+                    ratio=1.0,
+                    metadata={"role": "long_treasury"},
+                ),
             ]
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.muni_symbol,
-                signal_type=SignalType.SHORT,
-                strength=strength,
-                legs=legs,
-                metadata={
-                    "strategy": "muni_tax_arb_short",
-                    "muni_ratio_z": float(z_score),
-                    "tax_rate": self.marginal_tax_rate,
-                },
-            ))
-        elif abs(z_score) < self.exit_z:
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.muni_symbol,
-                signal_type=SignalType.EXIT,
-                strength=0.5,
-                metadata={"reason": "ratio_normalized", "z_score": float(z_score)},
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.muni_symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=strength,
+                    legs=legs,
+                    metadata={
+                        "strategy": "muni_tax_arb_short",
+                        "muni_ratio_z": float(z_score),
+                        "tax_rate": self.config.marginal_tax_rate,
+                    },
+                )
+            )
+        elif abs(z_score) < self.config.exit_z:
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.muni_symbol,
+                    signal_type=SignalType.EXIT,
+                    strength=0.5,
+                    metadata={"reason": "ratio_normalized", "z_score": float(z_score)},
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.muni_symbol, self.treasury_symbol],
+            symbols=[self.config.muni_symbol, self.config.treasury_symbol],
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 10,
+            lookback_days=self.config.lookback + 10,
             extra={"bond_info": True},
         )
 
 
-class CrossBorderTaxArbStrategy(Strategy):
+class CrossBorderTaxArbStrategyConfig(Config):
+    symbols: list[str]
+    home_tax_rate: float = 0.15
+    foreign_tax_rate: float = 0.30
+    min_div_yield: float = 0.02
+    ex_date_lookback: int = 5
+
+
+class CrossBorderTaxArbStrategy(Strategy[CrossBorderTaxArbStrategyConfig]):
     """Cross-Border Tax Arbitrage (Sections 13.2, 13.2.1).
 
     Exploit different tax treatments of dividends and capital gains across
@@ -213,44 +251,35 @@ class CrossBorderTaxArbStrategy(Strategy):
     name: str = "Cross-Border Tax Arb (13.2)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK, AssetClass.ETF]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "home_tax_rate": 0.15,
-            "foreign_tax_rate": 0.30,
-            "min_div_yield": 0.02,
-            "ex_date_lookback": 5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         # Dividend data: kwargs["dividend_data"] = dict[str, dict] with
         # "div_yield", "ex_date", "amount", "home_listing", "foreign_listing"
-        dividend_data: dict[str, dict] | None = kwargs.get("dividend_data")
+        dividend_data: dict[str, DividendData] | None = kwargs.get("dividend_data")
         if not dividend_data:
             return signals
 
-        for symbol in self.symbols:
-            div_info = dividend_data.get(symbol, {})
-            div_yield = div_info.get("div_yield", 0)
-            ex_date = div_info.get("ex_date")
-            home_listing = div_info.get("home_listing", symbol)
-            foreign_listing = div_info.get("foreign_listing")
-            amount = div_info.get("amount", 0)
+        for symbol in self.config.symbols:
+            div_info = dividend_data.get(symbol, DividendData())
+            div_yield = div_info.div_yield
+            ex_date = div_info.ex_date
+            home_listing = div_info.home_listing or symbol
+            foreign_listing = div_info.foreign_listing
+            amount = div_info.amount
 
-            if div_yield < self.min_div_yield:
+            if div_yield < self.config.min_div_yield:
                 continue
 
             if foreign_listing is None:
                 continue
 
             # Tax differential
-            home_after_tax = amount * (1.0 - self.home_tax_rate)
-            foreign_after_tax = amount * (1.0 - self.foreign_tax_rate)
+            home_after_tax = amount * (1.0 - self.config.home_tax_rate)
+            foreign_after_tax = amount * (1.0 - self.config.foreign_tax_rate)
             tax_savings = home_after_tax - foreign_after_tax
 
             if tax_savings <= 0:
@@ -259,7 +288,7 @@ class CrossBorderTaxArbStrategy(Strategy):
             # Check if near ex-date
             if ex_date is not None:
                 days_to_ex = (ex_date - now).days
-                if days_to_ex < 0 or days_to_ex > self.ex_date_lookback:
+                if days_to_ex < 0 or days_to_ex > self.config.ex_date_lookback:
                     continue
             else:
                 # No ex-date info; use div_yield signal
@@ -276,35 +305,49 @@ class CrossBorderTaxArbStrategy(Strategy):
 
             # Buy in home jurisdiction, sell in foreign
             legs = [
-                SignalLeg(symbol=home_listing, signal_type=SignalType.LONG,
-                          ratio=1.0, metadata={"role": "home_buy",
-                                                "tax_rate": self.home_tax_rate}),
-                SignalLeg(symbol=foreign_listing, signal_type=SignalType.SHORT,
-                          ratio=1.0, metadata={"role": "foreign_sell",
-                                                "tax_rate": self.foreign_tax_rate}),
+                SignalLeg(
+                    symbol=home_listing,
+                    signal_type=SignalType.LONG,
+                    ratio=1.0,
+                    metadata={
+                        "role": "home_buy",
+                        "tax_rate": self.config.home_tax_rate,
+                    },
+                ),
+                SignalLeg(
+                    symbol=foreign_listing,
+                    signal_type=SignalType.SHORT,
+                    ratio=1.0,
+                    metadata={
+                        "role": "foreign_sell",
+                        "tax_rate": self.config.foreign_tax_rate,
+                    },
+                ),
             ]
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                legs=legs,
-                metadata={
-                    "strategy": "cross_border_tax_arb",
-                    "div_yield": float(div_yield),
-                    "tax_savings": float(tax_savings),
-                    "tax_yield_diff": float(tax_yield_diff),
-                    "home_tax_rate": self.home_tax_rate,
-                    "foreign_tax_rate": self.foreign_tax_rate,
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    legs=legs,
+                    metadata={
+                        "strategy": "cross_border_tax_arb",
+                        "div_yield": float(div_yield),
+                        "tax_savings": float(tax_savings),
+                        "tax_yield_diff": float(tax_yield_diff),
+                        "home_tax_rate": self.config.home_tax_rate,
+                        "foreign_tax_rate": self.config.foreign_tax_rate,
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"dividend_data": True},

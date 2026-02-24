@@ -10,20 +10,25 @@ dominate, so the strategy includes configurable thresholds for minimum
 arbitrage profit after costs.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class TriangularArbitrageStrategy(Strategy):
+class TriangularArbitrageStrategyConfig(Config):
+    symbols: list[str]
+    triangles: Any = None
+    min_profit_bps: float = 5.0
+    transaction_cost_bps: float = 1.0
+
+
+class TriangularArbitrageStrategy(Strategy[TriangularArbitrageStrategyConfig]):
     """FX Triangular Arbitrage (Section 8.5).
 
     Given three currency pairs forming a triangle (e.g., EUR/USD, USD/JPY,
@@ -53,16 +58,6 @@ class TriangularArbitrageStrategy(Strategy):
 
     name: str = "FX Triangular Arbitrage (8.5)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
-
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "triangles": None,
-            "min_profit_bps": 5.0,
-            "transaction_cost_bps": 1.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
 
     @staticmethod
     def _parse_pair(pair: str) -> tuple[str, str]:
@@ -105,8 +100,9 @@ class TriangularArbitrageStrategy(Strategy):
 
         return triangles
 
-    def _get_rate(self, data: dict[str, pd.DataFrame], pair: str,
-                  base: str, quote: str) -> float | None:
+    def _get_rate(
+        self, data: dict[str, pd.DataFrame], pair: str, base: str, quote: str
+    ) -> float | None:
         """Get the latest exchange rate, inverting if necessary."""
         df = data.get(pair)
         if df is None or len(df) == 0:
@@ -120,16 +116,18 @@ class TriangularArbitrageStrategy(Strategy):
             return 1.0 / rate if rate != 0 else None
         return rate
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        triangles = self.triangles
+        triangles = self.config.triangles
         if triangles is None:
-            triangles = self._detect_triangles(self.symbols)
+            triangles = self._detect_triangles(self.config.symbols)
 
-        total_cost_bps = 3.0 * self.transaction_cost_bps  # 3 legs
-        threshold_bps = self.min_profit_bps + total_cost_bps
+        total_cost_bps = 3.0 * self.config.transaction_cost_bps  # 3 legs
+        threshold_bps = self.config.min_profit_bps + total_cost_bps
 
         for pair_ab, pair_bc, pair_ac in triangles:
             # Get latest rates
@@ -162,59 +160,87 @@ class TriangularArbitrageStrategy(Strategy):
             if discrepancy_bps > 0:
                 # Implied > Direct: buy AC directly, sell AB and BC
                 legs = [
-                    SignalLeg(symbol=pair_ac, signal_type=SignalType.LONG, ratio=1.0,
-                              metadata={"role": "direct_cross"}),
-                    SignalLeg(symbol=pair_ab, signal_type=SignalType.SHORT, ratio=1.0,
-                              metadata={"role": "leg_1"}),
-                    SignalLeg(symbol=pair_bc, signal_type=SignalType.SHORT, ratio=1.0,
-                              metadata={"role": "leg_2"}),
+                    SignalLeg(
+                        symbol=pair_ac,
+                        signal_type=SignalType.LONG,
+                        ratio=1.0,
+                        metadata={"role": "direct_cross"},
+                    ),
+                    SignalLeg(
+                        symbol=pair_ab,
+                        signal_type=SignalType.SHORT,
+                        ratio=1.0,
+                        metadata={"role": "leg_1"},
+                    ),
+                    SignalLeg(
+                        symbol=pair_bc,
+                        signal_type=SignalType.SHORT,
+                        ratio=1.0,
+                        metadata={"role": "leg_2"},
+                    ),
                 ]
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=pair_ac,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "triangular_arb",
-                        "implied_rate": float(implied_ac),
-                        "direct_rate": float(rate_ac),
-                        "discrepancy_bps": float(discrepancy_bps),
-                        "profit_bps": float(profit_bps),
-                        "triangle": [pair_ab, pair_bc, pair_ac],
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=pair_ac,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "triangular_arb",
+                            "implied_rate": float(implied_ac),
+                            "direct_rate": float(rate_ac),
+                            "discrepancy_bps": float(discrepancy_bps),
+                            "profit_bps": float(profit_bps),
+                            "triangle": [pair_ab, pair_bc, pair_ac],
+                        },
+                    )
+                )
             else:
                 # Implied < Direct: sell AC directly, buy AB and BC
                 legs = [
-                    SignalLeg(symbol=pair_ac, signal_type=SignalType.SHORT, ratio=1.0,
-                              metadata={"role": "direct_cross"}),
-                    SignalLeg(symbol=pair_ab, signal_type=SignalType.LONG, ratio=1.0,
-                              metadata={"role": "leg_1"}),
-                    SignalLeg(symbol=pair_bc, signal_type=SignalType.LONG, ratio=1.0,
-                              metadata={"role": "leg_2"}),
+                    SignalLeg(
+                        symbol=pair_ac,
+                        signal_type=SignalType.SHORT,
+                        ratio=1.0,
+                        metadata={"role": "direct_cross"},
+                    ),
+                    SignalLeg(
+                        symbol=pair_ab,
+                        signal_type=SignalType.LONG,
+                        ratio=1.0,
+                        metadata={"role": "leg_1"},
+                    ),
+                    SignalLeg(
+                        symbol=pair_bc,
+                        signal_type=SignalType.LONG,
+                        ratio=1.0,
+                        metadata={"role": "leg_2"},
+                    ),
                 ]
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=pair_ac,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "triangular_arb",
-                        "implied_rate": float(implied_ac),
-                        "direct_rate": float(rate_ac),
-                        "discrepancy_bps": float(discrepancy_bps),
-                        "profit_bps": float(profit_bps),
-                        "triangle": [pair_ab, pair_bc, pair_ac],
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=pair_ac,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "triangular_arb",
+                            "implied_rate": float(implied_ac),
+                            "direct_rate": float(rate_ac),
+                            "discrepancy_bps": float(discrepancy_bps),
+                            "profit_bps": float(profit_bps),
+                            "triangle": [pair_ab, pair_bc, pair_ac],
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.MINUTE_1,
             lookback_days=1,
         )

@@ -57,7 +57,11 @@ class Position(BaseModel):
         return self.quantity * (current_price - self.avg_entry_price)
 
     def total_pnl(self, current_price: float) -> float:
-        return self.realized_pnl + self.unrealized_pnl(current_price) - self.commission_paid
+        return (
+            self.realized_pnl
+            + self.unrealized_pnl(current_price)
+            - self.commission_paid
+        )
 
     def update(self, trade: Trade) -> None:
         """Update position with a new trade."""
@@ -80,8 +84,10 @@ class Position(BaseModel):
         else:
             # Reducing or reversing position
             close_qty = min(abs(new_qty), abs(self.quantity))
-            self.realized_pnl += close_qty * (trade.price - self.avg_entry_price) * (
-                1 if self.is_long else -1
+            self.realized_pnl += (
+                close_qty
+                * (trade.price - self.avg_entry_price)
+                * (1 if self.is_long else -1)
             )
             self.quantity += new_qty
             if (self.is_long and new_qty < -abs(self.quantity - new_qty)) or (

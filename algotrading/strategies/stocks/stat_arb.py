@@ -7,25 +7,33 @@ Implements:
   configurable weights into a composite portfolio.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 from algotrading.indicators.regression import ols_regression, pca_risk_factors
-
 
 # ---------------------------------------------------------------------------
 # Section 3.18 -- Statistical Arbitrage Optimization
 # ---------------------------------------------------------------------------
 
-class StatArbOptimizationStrategy(Strategy):
+
+class StatArbOptimizationStrategyConfig(Config):
+    symbols: list[str]
+    n_factors: int = 5
+    lookback: int = 252
+    max_gross_exposure: float = 2.0
+    max_position_weight: float = 0.10
+    alpha_lookback: int = 20
+
+
+class StatArbOptimizationStrategy(Strategy[StatArbOptimizationStrategyConfig]):
     """Statistical arbitrage via portfolio optimisation (Section 3.18).
 
     Build a dollar-neutral, beta-neutral portfolio that maximises expected
@@ -57,41 +65,31 @@ class StatArbOptimizationStrategy(Strategy):
     name: str = "Stat Arb Optimization (3.18)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "n_factors": 5,
-            "lookback": 252,
-            "max_gross_exposure": 2.0,
-            "max_position_weight": 0.10,
-            "alpha_lookback": 20,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         # Build returns matrix
         rets_dict: dict[str, pd.Series] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             df = data.get(sym)
-            if df is not None and len(df) >= self.lookback + 10:
+            if df is not None and len(df) >= self.config.lookback + 10:
                 rets_dict[sym] = df["Close"].pct_change()
         if len(rets_dict) < 5:
             return signals
 
         ret_df = pd.DataFrame(rets_dict).dropna()
-        if len(ret_df) < self.lookback:
+        if len(ret_df) < self.config.lookback:
             return signals
 
-        ret_window = ret_df.iloc[-self.lookback:]
+        ret_window = ret_df.iloc[-self.config.lookback :]
         syms = list(ret_window.columns)
         n = len(syms)
 
         # Factor model via PCA
-        n_factors = min(self.n_factors, n - 1)
+        n_factors = min(self.config.n_factors, n - 1)
         factors, eigenvalues, loadings = pca_risk_factors(ret_window, n_factors)
         if factors.empty:
             return signals
@@ -101,8 +99,10 @@ class StatArbOptimizationStrategy(Strategy):
         for i, sym in enumerate(syms):
             result = ols_regression(ret_window[sym], factors)
             residuals = result["residuals"]
-            if len(residuals) >= self.alpha_lookback:
-                alphas[sym] = float(residuals.iloc[-self.alpha_lookback:].mean())
+            if len(residuals) >= self.config.alpha_lookback:
+                alphas[sym] = float(
+                    residuals.iloc[-self.config.alpha_lookback :].mean()
+                )
 
         if len(alphas) < 3:
             return signals
@@ -136,43 +136,49 @@ class StatArbOptimizationStrategy(Strategy):
         # Scale to max gross exposure
         gross = np.sum(np.abs(raw_weights))
         if gross > 0:
-            raw_weights = raw_weights * self.max_gross_exposure / gross
+            raw_weights = raw_weights * self.config.max_gross_exposure / gross
 
         # Clip to position limits
-        raw_weights = np.clip(raw_weights, -self.max_position_weight, self.max_position_weight)
+        raw_weights = np.clip(
+            raw_weights,
+            -self.config.max_position_weight,
+            self.config.max_position_weight,
+        )
 
         # Re-centre to be dollar-neutral
         raw_weights -= raw_weights.mean()
 
         # Normalise gross exposure again
         gross = np.sum(np.abs(raw_weights))
-        if gross > self.max_gross_exposure:
-            raw_weights = raw_weights * self.max_gross_exposure / gross
+        if gross > self.config.max_gross_exposure:
+            raw_weights = raw_weights * self.config.max_gross_exposure / gross
 
         for i, sym in enumerate(syms):
             w = float(raw_weights[i])
             if abs(w) < 1e-6:
                 continue
             sig_type = SignalType.LONG if w > 0 else SignalType.SHORT
-            signals.append(Signal(
-                timestamp=now,
-                symbol=sym,
-                signal_type=sig_type,
-                strength=min(abs(w) / self.max_position_weight, 1.0),
-                target_weight=w,
-                metadata={
-                    "alpha": float(alphas.get(sym, 0.0)),
-                    "raw_weight": w,
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=sym,
+                    signal_type=sig_type,
+                    strength=min(abs(w) / self.config.max_position_weight, 1.0),
+                    target_weight=w,
+                    metadata={
+                        "alpha": float(alphas.get(sym, 0.0)),
+                        "raw_weight": w,
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 30,
+            lookback_days=self.config.lookback + 30,
         )
 
 
@@ -180,7 +186,17 @@ class StatArbOptimizationStrategy(Strategy):
 # Section 3.20 -- Alpha Combination
 # ---------------------------------------------------------------------------
 
-class AlphaCombinationStrategy(Strategy):
+
+class AlphaCombinationStrategyConfig(Config):
+    symbols: list[str]
+    sub_strategies: list[Any] = []
+    alpha_weights: list[Any] = []
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    dollar_neutral: bool = True
+
+
+class AlphaCombinationStrategy(Strategy[AlphaCombinationStrategyConfig]):
     """Combine multiple alpha signals into a single portfolio (Section 3.20).
 
     Each sub-strategy produces an alpha score per symbol.  This strategy
@@ -209,30 +225,24 @@ class AlphaCombinationStrategy(Strategy):
     name: str = "Alpha Combination (3.20)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "sub_strategies": [],
-            "alpha_weights": [],
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "dollar_neutral": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         # Collect alpha scores from sub-strategies and/or kwargs
         all_alphas: list[dict[str, float]] = []
 
-        for strat in self.sub_strategies:
+        for strat in self.config.sub_strategies:
             sub_signals = strat.generate_signals(data, **kwargs)
             alpha_dict: dict[str, float] = {}
             for sig in sub_signals:
-                score = sig.strength if sig.signal_type == SignalType.LONG else -sig.strength
+                score = (
+                    sig.strength
+                    if sig.signal_type == SignalType.LONG
+                    else -sig.strength
+                )
                 alpha_dict[sig.symbol] = score
             if alpha_dict:
                 all_alphas.append(alpha_dict)
@@ -246,7 +256,11 @@ class AlphaCombinationStrategy(Strategy):
             return signals
 
         # Default equal weights
-        weights = self.alpha_weights if self.alpha_weights else [1.0 / len(all_alphas)] * len(all_alphas)
+        weights = (
+            self.config.alpha_weights
+            if self.config.alpha_weights
+            else [1.0 / len(all_alphas)] * len(all_alphas)
+        )
         if len(weights) < len(all_alphas):
             weights.extend([1.0 / len(all_alphas)] * (len(all_alphas) - len(weights)))
         total_weight = sum(weights)
@@ -255,7 +269,7 @@ class AlphaCombinationStrategy(Strategy):
 
         # Combine
         combined: dict[str, float] = {}
-        for sym in self.symbols:
+        for sym in self.config.symbols:
             score = 0.0
             for i, alpha_dict in enumerate(all_alphas):
                 score += weights[i] * alpha_dict.get(sym, 0.0)
@@ -273,36 +287,45 @@ class AlphaCombinationStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         # Determine portfolio weights
-        n_long = max(1, int((ranks >= self.long_pct).sum()))
-        n_short = max(1, int((ranks <= self.short_pct).sum()))
+        n_long = max(1, int((ranks >= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks <= self.config.short_pct).sum()))
 
         for sym, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
+            sym = str(sym)
+            if pct_rank >= self.config.long_pct:
                 w = 1.0 / n_long
-                if self.dollar_neutral:
+                if self.config.dollar_neutral:
                     w = 0.5 / n_long  # half capital long
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.LONG,
-                    strength=float(scores[sym]),
-                    target_weight=w,
-                    metadata={"composite_score": float(scores[sym]),
-                              "percentile_rank": float(pct_rank)},
-                ))
-            elif pct_rank <= self.short_pct:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.LONG,
+                        strength=float(scores[sym]),
+                        target_weight=w,
+                        metadata={
+                            "composite_score": float(scores[sym]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
                 w = -1.0 / n_short
-                if self.dollar_neutral:
+                if self.config.dollar_neutral:
                     w = -0.5 / n_short
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.SHORT,
-                    strength=abs(float(scores[sym])),
-                    target_weight=w,
-                    metadata={"composite_score": float(scores[sym]),
-                              "percentile_rank": float(pct_rank)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.SHORT,
+                        strength=abs(float(scores[sym])),
+                        target_weight=w,
+                        metadata={
+                            "composite_score": float(scores[sym]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
@@ -310,13 +333,13 @@ class AlphaCombinationStrategy(Strategy):
         # Aggregate data requirements from sub-strategies
         max_lookback = 252
         need_fund = False
-        for strat in self.sub_strategies:
+        for strat in self.config.sub_strategies:
             req = strat.required_data()
             max_lookback = max(max_lookback, req.lookback_days)
             need_fund = need_fund or req.need_fundamentals
 
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=max_lookback,
             need_fundamentals=need_fund,

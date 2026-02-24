@@ -9,20 +9,28 @@ into the next month, paying the contango premium each cycle.  This strategy
 harvests that structural decay.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class VolatilityCarryStrategy(Strategy):
+class VolatilityCarryStrategyConfig(Config):
+    symbols: list[str]
+    vxx_symbol: str = "VXX"
+    vix_symbol: str = "VIX"
+    ux1_symbol: str = "UX1"
+    ux2_symbol: str = "UX2"
+    vix_panic_threshold: float = 30.0
+    min_contango_pct: float = 0.02
+
+
+class VolatilityCarryStrategy(Strategy[VolatilityCarryStrategyConfig]):
     """Volatility Carry via Short VXX (Section 7.3).
 
     Core trade: Short VXX to capture the negative roll yield inherent in
@@ -57,27 +65,16 @@ class VolatilityCarryStrategy(Strategy):
     name: str = "Volatility Carry Short VXX (7.3)"
     asset_classes: list[AssetClass] = [AssetClass.VOLATILITY, AssetClass.ETF]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "vxx_symbol": "VXX",
-            "vix_symbol": "VIX",
-            "ux1_symbol": "UX1",
-            "ux2_symbol": "UX2",
-            "vix_panic_threshold": 30.0,
-            "min_contango_pct": 0.02,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        vxx_df = data.get(self.vxx_symbol)
-        vix_df = data.get(self.vix_symbol)
-        ux1_df = data.get(self.ux1_symbol)
-        ux2_df = data.get(self.ux2_symbol)
+        vxx_df = data.get(self.config.vxx_symbol)
+        vix_df = data.get(self.config.vix_symbol)
+        ux1_df = data.get(self.config.ux1_symbol)
+        ux2_df = data.get(self.config.ux2_symbol)
 
         if vxx_df is None or len(vxx_df) == 0:
             return signals
@@ -85,15 +82,17 @@ class VolatilityCarryStrategy(Strategy):
         # Check VIX panic level
         if vix_df is not None and len(vix_df) > 0:
             vix_level = float(vix_df["Close"].iloc[-1])
-            if vix_level > self.vix_panic_threshold:
+            if vix_level > self.config.vix_panic_threshold:
                 # Exit signal if VIX is too high
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.vxx_symbol,
-                    signal_type=SignalType.EXIT,
-                    strength=1.0,
-                    metadata={"reason": "vix_panic", "vix_level": vix_level},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.vxx_symbol,
+                        signal_type=SignalType.EXIT,
+                        strength=1.0,
+                        metadata={"reason": "vix_panic", "vix_level": vix_level},
+                    )
+                )
                 return signals
         else:
             vix_level = None
@@ -107,17 +106,22 @@ class VolatilityCarryStrategy(Strategy):
                 if ux1_price > 0:
                     contango_pct = (ux2_price / ux1_price) - 1.0
 
-        if contango_pct is not None and contango_pct < self.min_contango_pct:
+        if contango_pct is not None and contango_pct < self.config.min_contango_pct:
             # Not enough contango -- exit or skip
             if contango_pct < 0:
                 # Backwardation: exit
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.vxx_symbol,
-                    signal_type=SignalType.EXIT,
-                    strength=0.8,
-                    metadata={"reason": "backwardation", "contango_pct": contango_pct},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.vxx_symbol,
+                        signal_type=SignalType.EXIT,
+                        strength=0.8,
+                        metadata={
+                            "reason": "backwardation",
+                            "contango_pct": contango_pct,
+                        },
+                    )
+                )
             return signals
 
         # Contango confirmed (or no futures data to check): short VXX
@@ -125,22 +129,30 @@ class VolatilityCarryStrategy(Strategy):
         if contango_pct is not None:
             strength = float(min(contango_pct / 0.10, 1.0))
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.vxx_symbol,
-            signal_type=SignalType.SHORT,
-            strength=strength,
-            metadata={
-                "contango_pct": float(contango_pct) if contango_pct is not None else None,
-                "vix_level": float(vix_level) if vix_level is not None else None,
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.vxx_symbol,
+                signal_type=SignalType.SHORT,
+                strength=strength,
+                metadata={
+                    "contango_pct": float(contango_pct)
+                    if contango_pct is not None
+                    else None,
+                    "vix_level": float(vix_level) if vix_level is not None else None,
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
-        symbols = [self.vxx_symbol]
-        for s in [self.vix_symbol, self.ux1_symbol, self.ux2_symbol]:
+        symbols = [self.config.vxx_symbol]
+        for s in [
+            self.config.vix_symbol,
+            self.config.ux1_symbol,
+            self.config.ux2_symbol,
+        ]:
             if s not in symbols:
                 symbols.append(s)
         return DataRequirements(
@@ -150,7 +162,15 @@ class VolatilityCarryStrategy(Strategy):
         )
 
 
-class HedgedVolatilityCarryStrategy(Strategy):
+class HedgedVolatilityCarryStrategyConfig(Config):
+    symbols: list[str]
+    vxx_symbol: str = "VXX"
+    futures_symbol: str = "UX1"
+    hedge_ratio_window: int = 60
+    hedge_ratio_cap: float = 0.5
+
+
+class HedgedVolatilityCarryStrategy(Strategy[HedgedVolatilityCarryStrategyConfig]):
     """Hedged Volatility Carry (Section 7.3.1).
 
     Short VXX and hedge with a long position in VIX futures sized to provide
@@ -172,18 +192,11 @@ class HedgedVolatilityCarryStrategy(Strategy):
     """
 
     name: str = "Hedged Volatility Carry (7.3.1)"
-    asset_classes: list[AssetClass] = [AssetClass.VOLATILITY, AssetClass.ETF, AssetClass.FUTURE]
-
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "vxx_symbol": "VXX",
-            "futures_symbol": "UX1",
-            "hedge_ratio_window": 60,
-            "hedge_ratio_cap": 0.5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
+    asset_classes: list[AssetClass] = [
+        AssetClass.VOLATILITY,
+        AssetClass.ETF,
+        AssetClass.FUTURE,
+    ]
 
     def _compute_hedge_ratio(self, vxx_rets: pd.Series, fut_rets: pd.Series) -> float:
         """Compute the beta of VXX returns to VIX futures returns."""
@@ -197,57 +210,64 @@ class HedgedVolatilityCarryStrategy(Strategy):
             return 0.3
 
         beta = cov / var_fut
-        return float(min(abs(beta), self.hedge_ratio_cap))
+        return float(min(abs(beta), self.config.hedge_ratio_cap))
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        vxx_df = data.get(self.vxx_symbol)
-        fut_df = data.get(self.futures_symbol)
+        vxx_df = data.get(self.config.vxx_symbol)
+        fut_df = data.get(self.config.futures_symbol)
 
         if vxx_df is None or fut_df is None:
             return signals
-        if len(vxx_df) < self.hedge_ratio_window or len(fut_df) < self.hedge_ratio_window:
+        if (
+            len(vxx_df) < self.config.hedge_ratio_window
+            or len(fut_df) < self.config.hedge_ratio_window
+        ):
             return signals
 
-        vxx_rets = vxx_df["Close"].pct_change().iloc[-self.hedge_ratio_window:]
-        fut_rets = fut_df["Close"].pct_change().iloc[-self.hedge_ratio_window:]
+        vxx_rets = vxx_df["Close"].pct_change().iloc[-self.config.hedge_ratio_window :]
+        fut_rets = fut_df["Close"].pct_change().iloc[-self.config.hedge_ratio_window :]
 
         hedge_ratio = self._compute_hedge_ratio(vxx_rets, fut_rets)
 
         legs = [
             SignalLeg(
-                symbol=self.vxx_symbol,
+                symbol=self.config.vxx_symbol,
                 signal_type=SignalType.SHORT,
                 ratio=1.0,
                 metadata={"role": "carry_leg"},
             ),
             SignalLeg(
-                symbol=self.futures_symbol,
+                symbol=self.config.futures_symbol,
                 signal_type=SignalType.LONG,
                 ratio=hedge_ratio,
                 metadata={"role": "hedge_leg"},
             ),
         ]
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.vxx_symbol,
-            signal_type=SignalType.SHORT,
-            strength=0.7,
-            legs=legs,
-            metadata={
-                "hedge_ratio": hedge_ratio,
-                "strategy": "hedged_vol_carry",
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.vxx_symbol,
+                signal_type=SignalType.SHORT,
+                strength=0.7,
+                legs=legs,
+                metadata={
+                    "hedge_ratio": hedge_ratio,
+                    "strategy": "hedged_vol_carry",
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.vxx_symbol, self.futures_symbol],
+            symbols=[self.config.vxx_symbol, self.config.futures_symbol],
             timeframe=Timeframe.DAILY,
-            lookback_days=self.hedge_ratio_window + 10,
+            lookback_days=self.config.hedge_ratio_window + 10,
         )

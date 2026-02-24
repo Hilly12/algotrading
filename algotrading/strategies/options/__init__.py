@@ -15,22 +15,73 @@ This package implements strategies 2.2 through 2.57 covering:
 """
 
 # 2.2 - 2.3: Covered strategies
+# 2.52: Box spread
+from .box import LongBox
+
+# 2.40 - 2.45: Butterfly spreads
+from .butterfly import (
+    LongCallButterfly,
+    LongIronButterfly,
+    LongPutButterfly,
+    ModifiedCallButterfly,
+    ModifiedPutButterfly,
+    ShortCallButterfly,
+    ShortIronButterfly,
+    ShortPutButterfly,
+)
+
+# 2.18 - 2.21: Calendar and diagonal spreads
+from .calendar import (
+    CalendarCallSpread,
+    CalendarPutSpread,
+    DiagonalCallSpread,
+    DiagonalPutSpread,
+)
+
+# 2.53 - 2.57: Collars and seagulls
+from .collar import (
+    BearishLongSeagull,
+    BearishShortSeagull,
+    BullishLongSeagull,
+    BullishShortSeagull,
+    Collar,
+)
+
+# 2.46 - 2.51: Condor spreads
+from .condor import (
+    LongCallCondor,
+    LongIronCondor,
+    LongPutCondor,
+    ShortCallCondor,
+    ShortIronCondor,
+    ShortPutCondor,
+)
 from .covered import CoveredCall, CoveredPut
+
+# 2.14 - 2.17: Ladders
+from .ladders import BearCallLadder, BearPutLadder, BullCallLadder, BullPutLadder
 
 # 2.4 - 2.5: Protective strategies
 from .protective import ProtectiveCall, ProtectivePut
+
+# 2.36 - 2.39: Ratio spreads
+from .ratio import (
+    CallRatioBackspread,
+    PutRatioBackspread,
+    RatioCallSpread,
+    RatioPutSpread,
+)
 
 # 2.6 - 2.9: Vertical spreads
 from .spreads import BearCallSpread, BearPutSpread, BullCallSpread, BullPutSpread
 
 # 2.10 - 2.13: Synthetic forwards and combos
-from .synthetics import LongCombo, LongSyntheticForward, ShortCombo, ShortSyntheticForward
-
-# 2.14 - 2.17: Ladders
-from .ladders import BearCallLadder, BearPutLadder, BullCallLadder, BullPutLadder
-
-# 2.18 - 2.21: Calendar and diagonal spreads
-from .calendar import CalendarCallSpread, CalendarPutSpread, DiagonalCallSpread, DiagonalPutSpread
+from .synthetics import (
+    LongCombo,
+    LongSyntheticForward,
+    ShortCombo,
+    ShortSyntheticForward,
+)
 
 # 2.22 - 2.35: Volatility strategies
 from .volatility import (
@@ -48,43 +99,6 @@ from .volatility import (
     ShortStrangle,
     Strap,
     Strip,
-)
-
-# 2.36 - 2.39: Ratio spreads
-from .ratio import CallRatioBackspread, PutRatioBackspread, RatioCallSpread, RatioPutSpread
-
-# 2.40 - 2.45: Butterfly spreads
-from .butterfly import (
-    LongCallButterfly,
-    LongIronButterfly,
-    LongPutButterfly,
-    ModifiedCallButterfly,
-    ModifiedPutButterfly,
-    ShortCallButterfly,
-    ShortIronButterfly,
-    ShortPutButterfly,
-)
-
-# 2.46 - 2.51: Condor spreads
-from .condor import (
-    LongCallCondor,
-    LongIronCondor,
-    LongPutCondor,
-    ShortCallCondor,
-    ShortIronCondor,
-    ShortPutCondor,
-)
-
-# 2.52: Box spread
-from .box import LongBox
-
-# 2.53 - 2.57: Collars and seagulls
-from .collar import (
-    BearishLongSeagull,
-    BearishShortSeagull,
-    BullishLongSeagull,
-    BullishShortSeagull,
-    Collar,
 )
 
 __all__ = [

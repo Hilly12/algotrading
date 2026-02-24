@@ -19,7 +19,9 @@ def ema(series: pd.Series, span: int) -> pd.Series:
 def wma(series: pd.Series, window: int) -> pd.Series:
     """Weighted Moving Average (linearly weighted)."""
     weights = np.arange(1, window + 1, dtype=float)
-    return series.rolling(window).apply(lambda x: np.dot(x, weights) / weights.sum(), raw=True)
+    return series.rolling(window).apply(
+        lambda x: np.dot(x, weights) / weights.sum(), raw=True
+    )
 
 
 def dema(series: pd.Series, span: int) -> pd.Series:
@@ -44,11 +46,14 @@ def hp_filter(series: pd.Series, lamb: float = 1600.0) -> tuple[pd.Series, pd.Se
     Used in FX strategies from the paper (Section 8.1).
     """
     from statsmodels.tsa.filters.hp_filter import hpfilter
+
     cycle, trend = hpfilter(series.dropna(), lamb=lamb)
     return trend, cycle
 
 
-def kama(series: pd.Series, window: int = 10, fast_span: int = 2, slow_span: int = 30) -> pd.Series:
+def kama(
+    series: pd.Series, window: int = 10, fast_span: int = 2, slow_span: int = 30
+) -> pd.Series:
     """Kaufman Adaptive Moving Average."""
     fast_sc = 2.0 / (fast_span + 1)
     slow_sc = 2.0 / (slow_span + 1)
@@ -79,6 +84,6 @@ def ma_crossover_signal(fast_ma: pd.Series, slow_ma: pd.Series) -> pd.Series:
     # Only keep actual crossover points
     changes = signal.diff()
     result = pd.Series(0, index=fast_ma.index)
-    result[changes == 2] = 1   # crossed up
+    result[changes == 2] = 1  # crossed up
     result[changes == -2] = -1  # crossed down
     return result

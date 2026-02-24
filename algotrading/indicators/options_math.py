@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.stats import norm
 from scipy.optimize import brentq
+from scipy.stats import norm
 
 
 def black_scholes_price(
@@ -33,7 +33,9 @@ def black_scholes_price(
     return K * np.exp(-r * T) * norm.cdf(-d2) - S * norm.cdf(-d1)
 
 
-def delta(S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call") -> float:
+def delta(
+    S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call"
+) -> float:
     """Option delta."""
     if T <= 0 or sigma <= 0:
         if option_type == "call":
@@ -54,7 +56,9 @@ def gamma(S: float, K: float, T: float, r: float, sigma: float) -> float:
     return norm.pdf(d1) / (S * sigma * np.sqrt(T))
 
 
-def theta(S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call") -> float:
+def theta(
+    S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call"
+) -> float:
     """Option theta (per day)."""
     if T <= 0 or sigma <= 0:
         return 0.0
@@ -75,7 +79,9 @@ def vega(S: float, K: float, T: float, r: float, sigma: float) -> float:
     return S * norm.pdf(d1) * np.sqrt(T) / 100
 
 
-def rho(S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call") -> float:
+def rho(
+    S: float, K: float, T: float, r: float, sigma: float, option_type: str = "call"
+) -> float:
     """Option rho."""
     if T <= 0 or sigma <= 0:
         return 0.0
@@ -86,7 +92,12 @@ def rho(S: float, K: float, T: float, r: float, sigma: float, option_type: str =
 
 
 def implied_volatility(
-    market_price: float, S: float, K: float, T: float, r: float, option_type: str = "call"
+    market_price: float,
+    S: float,
+    K: float,
+    T: float,
+    r: float,
+    option_type: str = "call",
 ) -> float:
     """Calculate implied volatility using Brent's method."""
     if T <= 0:
@@ -148,7 +159,9 @@ def multi_leg_payoff(
     return total
 
 
-def breakeven_points(legs: list[dict], price_range: tuple[float, float] = (0, 500), step: float = 0.01) -> list[float]:
+def breakeven_points(
+    legs: list[dict], price_range: tuple[float, float] = (0, 500), step: float = 0.01
+) -> list[float]:
     """Find breakeven points for a multi-leg position."""
     prices = np.arange(price_range[0], price_range[1], step)
     payoffs = [multi_leg_payoff(p, legs) for p in prices]

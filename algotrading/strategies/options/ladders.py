@@ -21,13 +21,12 @@ Bear Put Ladder (2.17):
     Profits if stock drops moderately; has unlimited risk below K1.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
@@ -44,7 +43,13 @@ from .helpers import (
 )
 
 
-class BullCallLadder(Strategy):
+class BullCallLadderConfig(Config):
+    underlying: str
+    k2_offset: float = 0.03
+    k3_offset: float = 0.06
+
+
+class BullCallLadder(Strategy[BullCallLadderConfig]):
     """Bull Call Ladder (Section 2.14).
 
     Legs:
@@ -58,33 +63,27 @@ class BullCallLadder(Strategy):
     name = "Bull Call Ladder"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        k2_offset: float = 0.03,
-        k3_offset: float = 0.06,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, k2_offset=k2_offset, k3_offset=k3_offset, **params)
-        self.underlying = underlying
-        self.k2_offset = k2_offset
-        self.k3_offset = k3_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bullish_trend(data, self.underlying):
+        if not is_bullish_trend(data, self.config.underlying):
             return []
 
         k1_opt = get_atm_strike(option_chain, spot, "call")
-        k2_opt = find_nearest_to_target(option_chain, spot * (1 + self.k2_offset), "call")
-        k3_opt = find_nearest_to_target(option_chain, spot * (1 + self.k3_offset), "call")
+        k2_opt = find_nearest_to_target(
+            option_chain, spot * (1 + self.config.k2_offset), "call"
+        )
+        k3_opt = find_nearest_to_target(
+            option_chain, spot * (1 + self.config.k3_offset), "call"
+        )
 
         if k1_opt is None or k2_opt is None or k3_opt is None:
             return []
@@ -92,35 +91,55 @@ class BullCallLadder(Strategy):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1_opt), SignalType.LONG, price_target=mid_price(k1_opt)),
-            make_leg(make_option_symbol(self.underlying, k2_opt), SignalType.SHORT, price_target=mid_price(k2_opt)),
-            make_leg(make_option_symbol(self.underlying, k3_opt), SignalType.SHORT, price_target=mid_price(k3_opt)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_opt),
+                SignalType.LONG,
+                price_target=mid_price(k1_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k2_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k3_opt),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=0.6,
-            metadata={
-                "strategy": "bull_call_ladder",
-                "K1": k1_opt.strike,
-                "K2": k2_opt.strike,
-                "K3": k3_opt.strike,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "bull_call_ladder",
+                    "K1": k1_opt.strike,
+                    "K2": k2_opt.strike,
+                    "K3": k3_opt.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BullPutLadder(Strategy):
+class BullPutLadderConfig(Config):
+    underlying: str
+    k2_offset: float = 0.03
+    k1_offset: float = 0.06
+
+
+class BullPutLadder(Strategy[BullPutLadderConfig]):
     """Bull Put Ladder (Section 2.15).
 
     Legs:
@@ -134,33 +153,27 @@ class BullPutLadder(Strategy):
     name = "Bull Put Ladder"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        k2_offset: float = 0.03,
-        k1_offset: float = 0.06,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, k2_offset=k2_offset, k1_offset=k1_offset, **params)
-        self.underlying = underlying
-        self.k2_offset = k2_offset
-        self.k1_offset = k1_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bullish_trend(data, self.underlying):
+        if not is_bullish_trend(data, self.config.underlying):
             return []
 
         k3_opt = get_atm_strike(option_chain, spot, "put")
-        k2_opt = find_nearest_to_target(option_chain, spot * (1 - self.k2_offset), "put")
-        k1_opt = find_nearest_to_target(option_chain, spot * (1 - self.k1_offset), "put")
+        k2_opt = find_nearest_to_target(
+            option_chain, spot * (1 - self.config.k2_offset), "put"
+        )
+        k1_opt = find_nearest_to_target(
+            option_chain, spot * (1 - self.config.k1_offset), "put"
+        )
 
         if k1_opt is None or k2_opt is None or k3_opt is None:
             return []
@@ -168,35 +181,55 @@ class BullPutLadder(Strategy):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k3_opt), SignalType.SHORT, price_target=mid_price(k3_opt)),
-            make_leg(make_option_symbol(self.underlying, k2_opt), SignalType.LONG, price_target=mid_price(k2_opt)),
-            make_leg(make_option_symbol(self.underlying, k1_opt), SignalType.LONG, price_target=mid_price(k1_opt)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k3_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_opt),
+                SignalType.LONG,
+                price_target=mid_price(k2_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_opt),
+                SignalType.LONG,
+                price_target=mid_price(k1_opt),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=0.6,
-            metadata={
-                "strategy": "bull_put_ladder",
-                "K1": k1_opt.strike,
-                "K2": k2_opt.strike,
-                "K3": k3_opt.strike,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "bull_put_ladder",
+                    "K1": k1_opt.strike,
+                    "K2": k2_opt.strike,
+                    "K3": k3_opt.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BearCallLadder(Strategy):
+class BearCallLadderConfig(Config):
+    underlying: str
+    k2_offset: float = 0.03
+    k3_offset: float = 0.06
+
+
+class BearCallLadder(Strategy[BearCallLadderConfig]):
     """Bear Call Ladder (Section 2.16).
 
     Legs:
@@ -210,33 +243,27 @@ class BearCallLadder(Strategy):
     name = "Bear Call Ladder"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        k2_offset: float = 0.03,
-        k3_offset: float = 0.06,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, k2_offset=k2_offset, k3_offset=k3_offset, **params)
-        self.underlying = underlying
-        self.k2_offset = k2_offset
-        self.k3_offset = k3_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bearish_trend(data, self.underlying):
+        if not is_bearish_trend(data, self.config.underlying):
             return []
 
         k1_opt = get_atm_strike(option_chain, spot, "call")
-        k2_opt = find_nearest_to_target(option_chain, spot * (1 + self.k2_offset), "call")
-        k3_opt = find_nearest_to_target(option_chain, spot * (1 + self.k3_offset), "call")
+        k2_opt = find_nearest_to_target(
+            option_chain, spot * (1 + self.config.k2_offset), "call"
+        )
+        k3_opt = find_nearest_to_target(
+            option_chain, spot * (1 + self.config.k3_offset), "call"
+        )
 
         if k1_opt is None or k2_opt is None or k3_opt is None:
             return []
@@ -244,35 +271,55 @@ class BearCallLadder(Strategy):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1_opt), SignalType.SHORT, price_target=mid_price(k1_opt)),
-            make_leg(make_option_symbol(self.underlying, k2_opt), SignalType.LONG, price_target=mid_price(k2_opt)),
-            make_leg(make_option_symbol(self.underlying, k3_opt), SignalType.LONG, price_target=mid_price(k3_opt)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k1_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_opt),
+                SignalType.LONG,
+                price_target=mid_price(k2_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_opt),
+                SignalType.LONG,
+                price_target=mid_price(k3_opt),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.SHORT,
-            legs=legs,
-            strength=0.6,
-            metadata={
-                "strategy": "bear_call_ladder",
-                "K1": k1_opt.strike,
-                "K2": k2_opt.strike,
-                "K3": k3_opt.strike,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "bear_call_ladder",
+                    "K1": k1_opt.strike,
+                    "K2": k2_opt.strike,
+                    "K3": k3_opt.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BearPutLadder(Strategy):
+class BearPutLadderConfig(Config):
+    underlying: str
+    k2_offset: float = 0.03
+    k1_offset: float = 0.06
+
+
+class BearPutLadder(Strategy[BearPutLadderConfig]):
     """Bear Put Ladder (Section 2.17).
 
     Legs:
@@ -286,33 +333,27 @@ class BearPutLadder(Strategy):
     name = "Bear Put Ladder"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        k2_offset: float = 0.03,
-        k1_offset: float = 0.06,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, k2_offset=k2_offset, k1_offset=k1_offset, **params)
-        self.underlying = underlying
-        self.k2_offset = k2_offset
-        self.k1_offset = k1_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bearish_trend(data, self.underlying):
+        if not is_bearish_trend(data, self.config.underlying):
             return []
 
         k3_opt = get_atm_strike(option_chain, spot, "put")
-        k2_opt = find_nearest_to_target(option_chain, spot * (1 - self.k2_offset), "put")
-        k1_opt = find_nearest_to_target(option_chain, spot * (1 - self.k1_offset), "put")
+        k2_opt = find_nearest_to_target(
+            option_chain, spot * (1 - self.config.k2_offset), "put"
+        )
+        k1_opt = find_nearest_to_target(
+            option_chain, spot * (1 - self.config.k1_offset), "put"
+        )
 
         if k1_opt is None or k2_opt is None or k3_opt is None:
             return []
@@ -320,28 +361,42 @@ class BearPutLadder(Strategy):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k3_opt), SignalType.LONG, price_target=mid_price(k3_opt)),
-            make_leg(make_option_symbol(self.underlying, k2_opt), SignalType.SHORT, price_target=mid_price(k2_opt)),
-            make_leg(make_option_symbol(self.underlying, k1_opt), SignalType.SHORT, price_target=mid_price(k1_opt)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_opt),
+                SignalType.LONG,
+                price_target=mid_price(k3_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k2_opt),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_opt),
+                SignalType.SHORT,
+                price_target=mid_price(k1_opt),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.SHORT,
-            legs=legs,
-            strength=0.6,
-            metadata={
-                "strategy": "bear_put_ladder",
-                "K1": k1_opt.strike,
-                "K2": k2_opt.strike,
-                "K3": k3_opt.strike,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "bear_put_ladder",
+                    "K1": k1_opt.strike,
+                    "K2": k2_opt.strike,
+                    "K3": k3_opt.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,

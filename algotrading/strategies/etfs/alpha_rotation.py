@@ -10,25 +10,31 @@ Implements:
   and low alpha.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.regression import fama_french_regression, ols_regression
-
+from algotrading.indicators.regression import fama_french_regression
 
 # ---------------------------------------------------------------------------
 # Section 4.2 -- Alpha Rotation
 # ---------------------------------------------------------------------------
 
-class AlphaRotation(Strategy):
+
+class AlphaRotationConfig(Config):
+    symbols: list[str]
+    formation_period: int = 252
+    long_pct: float = 0.9
+    short_pct: float = 0.1
+    annualize: bool = True
+
+
+class AlphaRotation(Strategy[AlphaRotationConfig]):
     """Alpha-based ETF rotation (Section 4.2).
 
     Instead of ranking ETFs by raw cumulative return (which captures both
@@ -59,28 +65,17 @@ class AlphaRotation(Strategy):
     name: str = "Alpha Rotation (4.2)"
     asset_classes: list[AssetClass] = [AssetClass.ETF]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "formation_period": 252,
-            "long_pct": 0.9,
-            "short_pct": 0.1,
-            "annualize": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     # ----- helpers --------------------------------------------------------
 
     def _build_returns(self, data: dict[str, pd.DataFrame]) -> dict[str, pd.Series]:
         """Compute daily returns for each symbol with enough history."""
         returns: dict[str, pd.Series] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.formation_period + 1:
+            if df is None or len(df) < self.config.formation_period + 1:
                 continue
             close = df["Close"]
-            rets = close.pct_change().iloc[-self.formation_period:]
+            rets = close.pct_change().iloc[-self.config.formation_period :]
             returns[symbol] = rets
         return returns
 
@@ -100,7 +95,9 @@ class AlphaRotation(Strategy):
 
     # ----- strategy logic -------------------------------------------------
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -113,6 +110,7 @@ class AlphaRotation(Strategy):
         alpha_scores: dict[str, float] = {}
 
         for symbol, rets in returns.items():
+            symbol = str(symbol)
             aligned_factors = factors.reindex(rets.index).dropna()
             aligned_rets = rets.reindex(aligned_factors.index).dropna()
             common = aligned_rets.index.intersection(aligned_factors.index)
@@ -125,11 +123,13 @@ class AlphaRotation(Strategy):
                 aligned_factors.loc[common, "MKT"],
                 aligned_factors.loc[common, "SMB"],
                 aligned_factors.loc[common, "HML"],
-                mom=aligned_factors.loc[common, "MOM"] if "MOM" in aligned_factors.columns else None,
+                mom=aligned_factors.loc[common, "MOM"]
+                if "MOM" in aligned_factors.columns
+                else None,
             )
             alpha = result["alpha"]
             # Annualize daily alpha: (1 + daily)^252 - 1
-            if self.annualize:
+            if self.config.annualize:
                 alpha = (1 + alpha) ** 252 - 1
 
             alpha_scores[symbol] = float(alpha)
@@ -140,44 +140,53 @@ class AlphaRotation(Strategy):
         scores = pd.Series(alpha_scores)
         ranks = scores.rank(pct=True)
 
-        n_long = max(1, int((ranks >= self.long_pct).sum()))
-        n_short = max(1, int((ranks <= self.short_pct).sum()))
+        n_long = max(1, int((ranks >= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks <= self.config.short_pct).sum()))
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=1.0 / n_long,
-                    metadata={
-                        "alpha": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=-1.0 / n_short,
-                    metadata={
-                        "alpha": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=1.0 / n_long,
+                        metadata={
+                            "alpha": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=-1.0 / n_short,
+                        metadata={
+                            "alpha": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.formation_period + 10,
+            lookback_days=self.config.formation_period + 10,
             extra={"factors": ["MKT", "SMB", "HML"]},
         )
 
@@ -186,7 +195,17 @@ class AlphaRotation(Strategy):
 # Section 4.3 -- R-Squared Rotation
 # ---------------------------------------------------------------------------
 
-class RSquaredRotation(Strategy):
+
+class RSquaredRotationConfig(Config):
+    symbols: list[str]
+    formation_period: int = 252
+    alpha_long_pct: float = 0.7
+    alpha_short_pct: float = 0.3
+    r2_low_pct: float = 0.3
+    r2_high_pct: float = 0.7
+
+
+class RSquaredRotation(Strategy[RSquaredRotationConfig]):
     """R-squared based rotation (Section 4.3).
 
     Run a factor regression for each ETF and record both alpha and R-squared.
@@ -220,30 +239,20 @@ class RSquaredRotation(Strategy):
     name: str = "R-Squared Rotation (4.3)"
     asset_classes: list[AssetClass] = [AssetClass.ETF]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "formation_period": 252,
-            "alpha_long_pct": 0.7,
-            "alpha_short_pct": 0.3,
-            "r2_low_pct": 0.3,
-            "r2_high_pct": 0.7,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         # Build factor matrix (reuse logic from AlphaRotation)
         all_rets: dict[str, pd.Series] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.formation_period + 1:
+            if df is None or len(df) < self.config.formation_period + 1:
                 continue
             close = df["Close"]
-            all_rets[symbol] = close.pct_change().iloc[-self.formation_period:]
+            all_rets[symbol] = close.pct_change().iloc[-self.config.formation_period :]
 
         if len(all_rets) < 2:
             return signals
@@ -252,12 +261,15 @@ class RSquaredRotation(Strategy):
         if factors is None or not {"MKT", "SMB", "HML"}.issubset(factors.columns):
             ret_df = pd.DataFrame(all_rets)
             mkt = ret_df.mean(axis=1)
-            factors = pd.DataFrame({"MKT": mkt, "SMB": 0.0, "HML": 0.0}, index=mkt.index)
+            factors = pd.DataFrame(
+                {"MKT": mkt, "SMB": 0.0, "HML": 0.0}, index=mkt.index
+            )
 
         alpha_map: dict[str, float] = {}
         r2_map: dict[str, float] = {}
 
         for symbol, rets in all_rets.items():
+            symbol = str(symbol)
             aligned_factors = factors.reindex(rets.index).dropna()
             aligned_rets = rets.reindex(aligned_factors.index).dropna()
             common = aligned_rets.index.intersection(aligned_factors.index)
@@ -269,7 +281,9 @@ class RSquaredRotation(Strategy):
                 aligned_factors.loc[common, "MKT"],
                 aligned_factors.loc[common, "SMB"],
                 aligned_factors.loc[common, "HML"],
-                mom=aligned_factors.loc[common, "MOM"] if "MOM" in aligned_factors.columns else None,
+                mom=aligned_factors.loc[common, "MOM"]
+                if "MOM" in aligned_factors.columns
+                else None,
             )
             alpha_map[symbol] = float(result["alpha"])
             r2_map[symbol] = float(result["r_squared"])
@@ -283,12 +297,16 @@ class RSquaredRotation(Strategy):
         r2_ranks = r2s.rank(pct=True)
 
         long_candidates = [
-            s for s in alphas.index
-            if alpha_ranks[s] >= self.alpha_long_pct and r2_ranks[s] <= self.r2_low_pct
+            str(s)
+            for s in alphas.index
+            if alpha_ranks[s] >= self.config.alpha_long_pct
+            and r2_ranks[s] <= self.config.r2_low_pct
         ]
         short_candidates = [
-            s for s in alphas.index
-            if alpha_ranks[s] <= self.alpha_short_pct and r2_ranks[s] >= self.r2_high_pct
+            str(s)
+            for s in alphas.index
+            if alpha_ranks[s] <= self.config.alpha_short_pct
+            and r2_ranks[s] >= self.config.r2_high_pct
         ]
 
         n_long = max(1, len(long_candidates))
@@ -296,42 +314,46 @@ class RSquaredRotation(Strategy):
 
         for symbol in long_candidates:
             strength = float(alpha_ranks[symbol])
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=min(strength, 1.0),
-                target_weight=1.0 / n_long,
-                metadata={
-                    "alpha": float(alphas[symbol]),
-                    "r_squared": float(r2s[symbol]),
-                    "alpha_rank": float(alpha_ranks[symbol]),
-                    "r2_rank": float(r2_ranks[symbol]),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=min(strength, 1.0),
+                    target_weight=1.0 / n_long,
+                    metadata={
+                        "alpha": float(alphas[symbol]),
+                        "r_squared": float(r2s[symbol]),
+                        "alpha_rank": float(alpha_ranks[symbol]),
+                        "r2_rank": float(r2_ranks[symbol]),
+                    },
+                )
+            )
 
         for symbol in short_candidates:
             strength = float(1.0 - alpha_ranks[symbol])
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.SHORT,
-                strength=min(strength, 1.0),
-                target_weight=-1.0 / n_short,
-                metadata={
-                    "alpha": float(alphas[symbol]),
-                    "r_squared": float(r2s[symbol]),
-                    "alpha_rank": float(alpha_ranks[symbol]),
-                    "r2_rank": float(r2_ranks[symbol]),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=min(strength, 1.0),
+                    target_weight=-1.0 / n_short,
+                    metadata={
+                        "alpha": float(alphas[symbol]),
+                        "r_squared": float(r2s[symbol]),
+                        "alpha_rank": float(alpha_ranks[symbol]),
+                        "r2_rank": float(r2_ranks[symbol]),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.formation_period + 10,
+            lookback_days=self.config.formation_period + 10,
             extra={"factors": ["MKT", "SMB", "HML"]},
         )

@@ -18,13 +18,12 @@ Directional volatility:
     Strap (2.34) -- bullish bias, Strip (2.35) -- bearish bias
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
@@ -45,12 +44,17 @@ from .helpers import (
     mid_price,
 )
 
-
 # ===================================================================
 # 2.22  Long Straddle
 # ===================================================================
 
-class LongStraddle(Strategy):
+
+class LongStraddleConfig(Config):
+    underlying: str
+    iv_threshold: float = 0.3
+
+
+class LongStraddle(Strategy[LongStraddleConfig]):
     """Long Straddle (Section 2.22).
 
     Legs:
@@ -65,52 +69,78 @@ class LongStraddle(Strategy):
     name = "Long Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, iv_threshold: float = 0.3, **params: Any) -> None:
-        super().__init__(underlying=underlying, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         # Prefer buying vol when IV is low
-        if self.iv_threshold < 1.0 and not is_low_iv_environment(
-            chain, data, self.underlying, threshold=self.iv_threshold
+        if self.config.iv_threshold < 1.0 and not is_low_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
         ):
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
-        atm_put = find_nearest_to_target(chain, atm_call.strike if atm_call else spot, "put")
+        atm_put = find_nearest_to_target(
+            chain, atm_call.strike if atm_call else spot, "put"
+        )
         if atm_call is None or atm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.LONG, price_target=mid_price(atm_call)),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.LONG, price_target=mid_price(atm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.LONG,
+                price_target=mid_price(atm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.LONG,
+                price_target=mid_price(atm_put),
+            ),
         ]
         total_premium = mid_price(atm_call) + mid_price(atm_put)
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=0.7,
-            metadata={"strategy": "long_straddle", "strike": atm_call.strike, "total_premium": total_premium, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "long_straddle",
+                    "strike": atm_call.strike,
+                    "total_premium": total_premium,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.23  Long Strangle
 # ===================================================================
 
-class LongStrangle(Strategy):
+
+class LongStrangleConfig(Config):
+    underlying: str
+    offset: float = 0.03
+    iv_threshold: float = 0.3
+
+
+class LongStrangle(Strategy[LongStrangleConfig]):
     """Long Strangle (Section 2.23).
 
     Legs:
@@ -125,46 +155,73 @@ class LongStrangle(Strategy):
     name = "Long Strangle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, offset: float = 0.03, iv_threshold: float = 0.3, **params: Any) -> None:
-        super().__init__(underlying=underlying, offset=offset, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.offset = offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if self.iv_threshold < 1.0 and not is_low_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if self.config.iv_threshold < 1.0 and not is_low_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
-        otm_call = get_otm_call(chain, spot, offset=self.offset)
-        otm_put = get_otm_put(chain, spot, offset=self.offset)
+        otm_call = get_otm_call(chain, spot, offset=self.config.offset)
+        otm_put = get_otm_put(chain, spot, offset=self.config.offset)
         if otm_call is None or otm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, otm_call), SignalType.LONG, price_target=mid_price(otm_call)),
-            make_leg(make_option_symbol(self.underlying, otm_put), SignalType.LONG, price_target=mid_price(otm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_call),
+                SignalType.LONG,
+                price_target=mid_price(otm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_put),
+                SignalType.LONG,
+                price_target=mid_price(otm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_strangle", "call_strike": otm_call.strike, "put_strike": otm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_strangle",
+                    "call_strike": otm_call.strike,
+                    "put_strike": otm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.24  Long Guts
 # ===================================================================
 
-class LongGuts(Strategy):
+
+class LongGutsConfig(Config):
+    underlying: str
+    offset: float = 0.03
+
+
+class LongGuts(Strategy[LongGutsConfig]):
     """Long Guts (Section 2.24).
 
     Legs:
@@ -179,42 +236,68 @@ class LongGuts(Strategy):
     name = "Long Guts"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, offset: float = 0.03, **params: Any) -> None:
-        super().__init__(underlying=underlying, offset=offset, **params)
-        self.underlying = underlying
-        self.offset = offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        itm_call = get_itm_call(chain, spot, offset=self.offset)
-        itm_put = get_itm_put(chain, spot, offset=self.offset)
+        itm_call = get_itm_call(chain, spot, offset=self.config.offset)
+        itm_put = get_itm_put(chain, spot, offset=self.config.offset)
         if itm_call is None or itm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, itm_call), SignalType.LONG, price_target=mid_price(itm_call)),
-            make_leg(make_option_symbol(self.underlying, itm_put), SignalType.LONG, price_target=mid_price(itm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, itm_call),
+                SignalType.LONG,
+                price_target=mid_price(itm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, itm_put),
+                SignalType.LONG,
+                price_target=mid_price(itm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_guts", "call_strike": itm_call.strike, "put_strike": itm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_guts",
+                    "call_strike": itm_call.strike,
+                    "put_strike": itm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.25  Short Straddle
 # ===================================================================
 
-class ShortStraddle(Strategy):
+
+class ShortStraddleConfig(Config):
+    underlying: str
+    iv_threshold: float = 0.5
+
+
+class ShortStraddle(Strategy[ShortStraddleConfig]):
     """Short Straddle (Section 2.25).
 
     Legs:
@@ -229,48 +312,79 @@ class ShortStraddle(Strategy):
     name = "Short Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
-        if not is_neutral_outlook(data, self.underlying):
+        if not is_neutral_outlook(data, self.config.underlying):
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
-        atm_put = find_nearest_to_target(chain, atm_call.strike if atm_call else spot, "put")
+        atm_put = find_nearest_to_target(
+            chain, atm_call.strike if atm_call else spot, "put"
+        )
         if atm_call is None or atm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.SHORT, price_target=mid_price(atm_call)),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.SHORT, price_target=mid_price(atm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.SHORT,
+                price_target=mid_price(atm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.SHORT,
+                price_target=mid_price(atm_put),
+            ),
         ]
         total_credit = mid_price(atm_call) + mid_price(atm_put)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.7,
-            metadata={"strategy": "short_straddle", "strike": atm_call.strike, "total_credit": total_credit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "short_straddle",
+                    "strike": atm_call.strike,
+                    "total_credit": total_credit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.26  Short Strangle
 # ===================================================================
 
-class ShortStrangle(Strategy):
+
+class ShortStrangleConfig(Config):
+    underlying: str
+    offset: float = 0.05
+    iv_threshold: float = 0.5
+
+
+class ShortStrangle(Strategy[ShortStrangleConfig]):
     """Short Strangle (Section 2.26).
 
     Legs:
@@ -285,48 +399,76 @@ class ShortStrangle(Strategy):
     name = "Short Strangle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, offset: float = 0.05, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, offset=offset, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.offset = offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
-        if not is_neutral_outlook(data, self.underlying):
+        if not is_neutral_outlook(data, self.config.underlying):
             return []
 
-        otm_call = get_otm_call(chain, spot, offset=self.offset)
-        otm_put = get_otm_put(chain, spot, offset=self.offset)
+        otm_call = get_otm_call(chain, spot, offset=self.config.offset)
+        otm_put = get_otm_put(chain, spot, offset=self.config.offset)
         if otm_call is None or otm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, otm_call), SignalType.SHORT, price_target=mid_price(otm_call)),
-            make_leg(make_option_symbol(self.underlying, otm_put), SignalType.SHORT, price_target=mid_price(otm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_call),
+                SignalType.SHORT,
+                price_target=mid_price(otm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_put),
+                SignalType.SHORT,
+                price_target=mid_price(otm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.7,
-            metadata={"strategy": "short_strangle", "call_strike": otm_call.strike, "put_strike": otm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "short_strangle",
+                    "call_strike": otm_call.strike,
+                    "put_strike": otm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.27  Short Guts
 # ===================================================================
 
-class ShortGuts(Strategy):
+
+class ShortGutsConfig(Config):
+    underlying: str
+    offset: float = 0.03
+    iv_threshold: float = 0.5
+
+
+class ShortGuts(Strategy[ShortGutsConfig]):
     """Short Guts (Section 2.27).
 
     Legs:
@@ -341,48 +483,74 @@ class ShortGuts(Strategy):
     name = "Short Guts"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, offset: float = 0.03, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, offset=offset, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.offset = offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
-        if not is_neutral_outlook(data, self.underlying):
+        if not is_neutral_outlook(data, self.config.underlying):
             return []
 
-        itm_call = get_itm_call(chain, spot, offset=self.offset)
-        itm_put = get_itm_put(chain, spot, offset=self.offset)
+        itm_call = get_itm_call(chain, spot, offset=self.config.offset)
+        itm_put = get_itm_put(chain, spot, offset=self.config.offset)
         if itm_call is None or itm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, itm_call), SignalType.SHORT, price_target=mid_price(itm_call)),
-            make_leg(make_option_symbol(self.underlying, itm_put), SignalType.SHORT, price_target=mid_price(itm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, itm_call),
+                SignalType.SHORT,
+                price_target=mid_price(itm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, itm_put),
+                SignalType.SHORT,
+                price_target=mid_price(itm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.6,
-            metadata={"strategy": "short_guts", "call_strike": itm_call.strike, "put_strike": itm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "short_guts",
+                    "call_strike": itm_call.strike,
+                    "put_strike": itm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.28  Long Call Synthetic Straddle
 # ===================================================================
 
-class LongCallSyntheticStraddle(Strategy):
+
+class LongCallSyntheticStraddleConfig(Config):
+    underlying: str
+
+
+class LongCallSyntheticStraddle(Strategy[LongCallSyntheticStraddleConfig]):
     """Long Call Synthetic Straddle (Section 2.28).
 
     Legs:
@@ -396,15 +564,13 @@ class LongCallSyntheticStraddle(Strategy):
     name = "Long Call Synthetic Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, **params: Any) -> None:
-        super().__init__(underlying=underlying, **params)
-        self.underlying = underlying
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
@@ -413,23 +579,47 @@ class LongCallSyntheticStraddle(Strategy):
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.SHORT, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.LONG, ratio=2.0, price_target=mid_price(atm_call)),
+            make_leg(self.config.underlying, SignalType.SHORT, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(atm_call),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_call_synthetic_straddle", "strike": atm_call.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_call_synthetic_straddle",
+                    "strike": atm_call.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.29  Long Put Synthetic Straddle
 # ===================================================================
 
-class LongPutSyntheticStraddle(Strategy):
+
+class LongPutSyntheticStraddleConfig(Config):
+    underlying: str
+
+
+class LongPutSyntheticStraddle(Strategy[LongPutSyntheticStraddleConfig]):
     """Long Put Synthetic Straddle (Section 2.29).
 
     Legs:
@@ -443,15 +633,13 @@ class LongPutSyntheticStraddle(Strategy):
     name = "Long Put Synthetic Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, **params: Any) -> None:
-        super().__init__(underlying=underlying, **params)
-        self.underlying = underlying
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
@@ -460,23 +648,48 @@ class LongPutSyntheticStraddle(Strategy):
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.LONG, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.LONG, ratio=2.0, price_target=mid_price(atm_put)),
+            make_leg(self.config.underlying, SignalType.LONG, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(atm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_put_synthetic_straddle", "strike": atm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_put_synthetic_straddle",
+                    "strike": atm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.30  Short Call Synthetic Straddle
 # ===================================================================
 
-class ShortCallSyntheticStraddle(Strategy):
+
+class ShortCallSyntheticStraddleConfig(Config):
+    underlying: str
+    iv_threshold: float = 0.5
+
+
+class ShortCallSyntheticStraddle(Strategy[ShortCallSyntheticStraddleConfig]):
     """Short Call Synthetic Straddle (Section 2.30).
 
     Legs:
@@ -490,20 +703,19 @@ class ShortCallSyntheticStraddle(Strategy):
     name = "Short Call Synthetic Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
@@ -511,23 +723,48 @@ class ShortCallSyntheticStraddle(Strategy):
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.LONG, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.SHORT, ratio=2.0, price_target=mid_price(atm_call)),
+            make_leg(self.config.underlying, SignalType.LONG, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(atm_call),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.6,
-            metadata={"strategy": "short_call_synthetic_straddle", "strike": atm_call.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "short_call_synthetic_straddle",
+                    "strike": atm_call.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.31  Short Put Synthetic Straddle
 # ===================================================================
 
-class ShortPutSyntheticStraddle(Strategy):
+
+class ShortPutSyntheticStraddleConfig(Config):
+    underlying: str
+    iv_threshold: float = 0.5
+
+
+class ShortPutSyntheticStraddle(Strategy[ShortPutSyntheticStraddleConfig]):
     """Short Put Synthetic Straddle (Section 2.31).
 
     Legs:
@@ -541,20 +778,19 @@ class ShortPutSyntheticStraddle(Strategy):
     name = "Short Put Synthetic Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
         atm_put = get_atm_strike(chain, spot, "put")
@@ -562,23 +798,48 @@ class ShortPutSyntheticStraddle(Strategy):
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.SHORT, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.SHORT, ratio=2.0, price_target=mid_price(atm_put)),
+            make_leg(self.config.underlying, SignalType.SHORT, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(atm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.6,
-            metadata={"strategy": "short_put_synthetic_straddle", "strike": atm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "short_put_synthetic_straddle",
+                    "strike": atm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.32  Covered Short Straddle
 # ===================================================================
 
-class CoveredShortStraddle(Strategy):
+
+class CoveredShortStraddleConfig(Config):
+    underlying: str
+    iv_threshold: float = 0.5
+
+
+class CoveredShortStraddle(Strategy[CoveredShortStraddleConfig]):
     """Covered Short Straddle (Section 2.32).
 
     Legs:
@@ -594,46 +855,76 @@ class CoveredShortStraddle(Strategy):
     name = "Covered Short Straddle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
-        atm_put = find_nearest_to_target(chain, atm_call.strike if atm_call else spot, "put")
+        atm_put = find_nearest_to_target(
+            chain, atm_call.strike if atm_call else spot, "put"
+        )
         if atm_call is None or atm_put is None:
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.LONG, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.SHORT, price_target=mid_price(atm_call)),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.SHORT, price_target=mid_price(atm_put)),
+            make_leg(self.config.underlying, SignalType.LONG, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.SHORT,
+                price_target=mid_price(atm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.SHORT,
+                price_target=mid_price(atm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "covered_short_straddle", "strike": atm_call.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "covered_short_straddle",
+                    "strike": atm_call.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.33  Covered Short Strangle
 # ===================================================================
 
-class CoveredShortStrangle(Strategy):
+
+class CoveredShortStrangleConfig(Config):
+    underlying: str
+    offset: float = 0.05
+    iv_threshold: float = 0.5
+
+
+class CoveredShortStrangle(Strategy[CoveredShortStrangleConfig]):
     """Covered Short Strangle (Section 2.33).
 
     Legs:
@@ -648,47 +939,73 @@ class CoveredShortStrangle(Strategy):
     name = "Covered Short Strangle"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, offset: float = 0.05, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, offset=offset, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.offset = offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
-        otm_call = get_otm_call(chain, spot, offset=self.offset)
-        otm_put = get_otm_put(chain, spot, offset=self.offset)
+        otm_call = get_otm_call(chain, spot, offset=self.config.offset)
+        otm_put = get_otm_put(chain, spot, offset=self.config.offset)
         if otm_call is None or otm_put is None:
             return []
 
         legs = [
-            make_leg(self.underlying, SignalType.LONG, ratio=1.0),
-            make_leg(make_option_symbol(self.underlying, otm_call), SignalType.SHORT, price_target=mid_price(otm_call)),
-            make_leg(make_option_symbol(self.underlying, otm_put), SignalType.SHORT, price_target=mid_price(otm_put)),
+            make_leg(self.config.underlying, SignalType.LONG, ratio=1.0),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_call),
+                SignalType.SHORT,
+                price_target=mid_price(otm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, otm_put),
+                SignalType.SHORT,
+                price_target=mid_price(otm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "covered_short_strangle", "call_strike": otm_call.strike, "put_strike": otm_put.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "covered_short_strangle",
+                    "call_strike": otm_call.strike,
+                    "put_strike": otm_put.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.34  Strap
 # ===================================================================
 
-class Strap(Strategy):
+
+class StrapConfig(Config):
+    underlying: str
+
+
+class Strap(Strategy[StrapConfig]):
     """Strap (Section 2.34).
 
     Legs:
@@ -703,41 +1020,66 @@ class Strap(Strategy):
     name = "Strap"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, **params: Any) -> None:
-        super().__init__(underlying=underlying, **params)
-        self.underlying = underlying
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
-        atm_put = find_nearest_to_target(chain, atm_call.strike if atm_call else spot, "put")
+        atm_put = find_nearest_to_target(
+            chain, atm_call.strike if atm_call else spot, "put"
+        )
         if atm_call is None or atm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.LONG, ratio=2.0, price_target=mid_price(atm_call)),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.LONG, ratio=1.0, price_target=mid_price(atm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(atm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(atm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "strap", "strike": atm_call.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={"strategy": "strap", "strike": atm_call.strike, "spot": spot},
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.35  Strip
 # ===================================================================
 
-class Strip(Strategy):
+
+class StripConfig(Config):
+    underlying: str
+
+
+class Strip(Strategy[StripConfig]):
     """Strip (Section 2.35).
 
     Legs:
@@ -752,31 +1094,51 @@ class Strip(Strategy):
     name = "Strip"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, **params: Any) -> None:
-        super().__init__(underlying=underlying, **params)
-        self.underlying = underlying
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         atm_call = get_atm_strike(chain, spot, "call")
-        atm_put = find_nearest_to_target(chain, atm_call.strike if atm_call else spot, "put")
+        atm_put = find_nearest_to_target(
+            chain, atm_call.strike if atm_call else spot, "put"
+        )
         if atm_call is None or atm_put is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, atm_call), SignalType.LONG, ratio=1.0, price_target=mid_price(atm_call)),
-            make_leg(make_option_symbol(self.underlying, atm_put), SignalType.LONG, ratio=2.0, price_target=mid_price(atm_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_call),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(atm_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, atm_put),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(atm_put),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "strip", "strike": atm_call.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={"strategy": "strip", "strike": atm_call.strike, "spot": spot},
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )

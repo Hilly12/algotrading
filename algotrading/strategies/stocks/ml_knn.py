@@ -5,22 +5,32 @@ Implements:
   past returns / technical indicators to predict the next-period direction.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.volatility import historical_volatility
-from algotrading.indicators.moving_averages import sma, ema
+from algotrading.indicators.moving_averages import sma
 
 
-class KNNStrategy(Strategy):
+class KNNStrategyConfig(Config):
+    symbols: list[str]
+    k: int = 10
+    feature_lookback: int = 10
+    training_window: int = 504
+    prediction_horizon: int = 5
+    long_threshold: float = 0.005
+    short_threshold: float = -0.005
+    distance_metric: str = "euclidean"
+    use_volume_features: bool = True
+
+
+class KNNStrategy(Strategy[KNNStrategyConfig]):
     """K-Nearest Neighbours single-stock prediction (Section 3.17).
 
     For each stock, construct a feature vector at each point in time from
@@ -55,21 +65,6 @@ class KNNStrategy(Strategy):
     name: str = "KNN Prediction (3.17)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "k": 10,
-            "feature_lookback": 10,
-            "training_window": 504,
-            "prediction_horizon": 5,
-            "long_threshold": 0.005,
-            "short_threshold": -0.005,
-            "distance_metric": "euclidean",
-            "use_volume_features": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     # ------------------------------------------------------------------
     # Feature engineering
     # ------------------------------------------------------------------
@@ -90,7 +85,7 @@ class KNNStrategy(Strategy):
         features: dict[str, pd.Series] = {}
 
         # Lagged returns
-        for lag in range(self.feature_lookback):
+        for lag in range(self.config.feature_lookback):
             features[f"ret_lag_{lag}"] = ret.shift(lag)
 
         # Rolling volatility
@@ -106,7 +101,7 @@ class KNNStrategy(Strategy):
         features["hl_range"] = (df["High"] - df["Low"]) / close
 
         # Volume features
-        if self.use_volume_features:
+        if self.config.use_volume_features:
             vol = df["Volume"].astype(float)
             vol_ma = vol.rolling(20).mean()
             features["vol_ratio"] = vol / vol_ma
@@ -118,23 +113,29 @@ class KNNStrategy(Strategy):
     def _build_target(self, df: pd.DataFrame) -> pd.Series:
         """Build the prediction target: forward N-bar return."""
         close = df["Close"]
-        fwd_ret = close.shift(-self.prediction_horizon) / close - 1.0
+        fwd_ret = close.shift(-self.config.prediction_horizon) / close - 1.0
         return fwd_ret
 
     # ------------------------------------------------------------------
     # Signals
     # ------------------------------------------------------------------
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         from sklearn.neighbors import KNeighborsRegressor
         from sklearn.preprocessing import StandardScaler
 
         signals: list[Signal] = []
         now = datetime.now()
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.training_window + self.prediction_horizon + 50:
+            if (
+                df is None
+                or len(df)
+                < self.config.training_window + self.config.prediction_horizon + 50
+            ):
                 continue
 
             features = self._build_features(df)
@@ -142,14 +143,17 @@ class KNNStrategy(Strategy):
 
             # Combine and drop NaNs for training set
             combined = pd.concat([features, target.rename("target")], axis=1).dropna()
-            if len(combined) < self.training_window:
+            if len(combined) < self.config.training_window:
                 continue
 
             # Training set: all except the last prediction_horizon rows
             # (target is NaN for the most recent rows because it uses forward returns)
             # Use the most recent training_window rows that have a valid target.
-            train = combined.iloc[-self.training_window - self.prediction_horizon:-self.prediction_horizon]
-            if len(train) < self.k * 2:
+            train = combined.iloc[
+                -self.config.training_window
+                - self.config.prediction_horizon : -self.config.prediction_horizon
+            ]
+            if len(train) < self.config.k * 2:
                 continue
 
             X_train = train.drop(columns=["target"]).values
@@ -167,14 +171,14 @@ class KNNStrategy(Strategy):
             X_current_scaled = scaler.transform(X_current)
 
             # Map distance metric
-            metric = self.distance_metric
+            metric = self.config.distance_metric
             if metric == "cosine":
                 # scikit-learn KNN does not support cosine by name;
                 # use the metric callable or fall back.
                 metric = "minkowski"
 
             knn = KNeighborsRegressor(
-                n_neighbors=min(self.k, len(X_train)),
+                n_neighbors=min(self.config.k, len(X_train)),
                 metric=metric,
                 weights="distance",
             )
@@ -190,38 +194,44 @@ class KNNStrategy(Strategy):
             else:
                 confidence = 1.0
 
-            if prediction > self.long_threshold:
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=confidence,
-                    metadata={
-                        "predicted_return": prediction,
-                        "prediction_std": pred_std,
-                        "k_used": min(self.k, len(X_train)),
-                        "horizon": self.prediction_horizon,
-                    },
-                ))
-            elif prediction < self.short_threshold:
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=confidence,
-                    metadata={
-                        "predicted_return": prediction,
-                        "prediction_std": pred_std,
-                        "k_used": min(self.k, len(X_train)),
-                        "horizon": self.prediction_horizon,
-                    },
-                ))
+            if prediction > self.config.long_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=confidence,
+                        metadata={
+                            "predicted_return": prediction,
+                            "prediction_std": pred_std,
+                            "k_used": min(self.config.k, len(X_train)),
+                            "horizon": self.config.prediction_horizon,
+                        },
+                    )
+                )
+            elif prediction < self.config.short_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=confidence,
+                        metadata={
+                            "predicted_return": prediction,
+                            "prediction_std": pred_std,
+                            "k_used": min(self.config.k, len(X_train)),
+                            "horizon": self.config.prediction_horizon,
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.training_window + self.prediction_horizon + 60,
+            lookback_days=self.config.training_window
+            + self.config.prediction_horizon
+            + 60,
         )

@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ..core.risk import RiskManager
+from ..core.types import OrderStatus, OrderType, Side
 from .base import Broker
 from .models import AccountInfo, Fill, Order
-from ..core.types import OrderStatus, OrderType, Side
 
 
 class SimulatedBroker(Broker):

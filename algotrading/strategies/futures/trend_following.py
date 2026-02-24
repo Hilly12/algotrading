@@ -10,22 +10,33 @@ an independent trend signal, and capital is allocated proportionally to inverse
 volatility so that each market contributes approximately equal risk.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.moving_averages import sma, ema, ma_crossover_signal
-from algotrading.indicators.volatility import historical_volatility, atr
+from algotrading.indicators.moving_averages import ema, sma
+from algotrading.indicators.volatility import atr, historical_volatility
 
 
-class TrendFollowingStrategy(Strategy):
+class TrendFollowingStrategyConfig(Config):
+    symbols: list[str]
+    fast_ma: int = 20
+    slow_ma: int = 60
+    breakout_window: int = 40
+    momentum_lookback: int = 252
+    vol_lookback: int = 60
+    signal_weights: Any = {"ma": 0.4, "breakout": 0.3, "tsmom": 0.3}
+    vol_target: float = 0.10
+    use_ema: bool = True
+
+
+class TrendFollowingStrategy(Strategy[TrendFollowingStrategyConfig]):
     """Trend following / momentum strategy for futures (Section 10.4).
 
     Combines three complementary trend signals for each futures market:
@@ -70,28 +81,13 @@ class TrendFollowingStrategy(Strategy):
     name: str = "Trend Following / Momentum (10.4)"
     asset_classes: list[AssetClass] = [AssetClass.FUTURE]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "fast_ma": 20,
-            "slow_ma": 60,
-            "breakout_window": 40,
-            "momentum_lookback": 252,
-            "vol_lookback": 60,
-            "signal_weights": {"ma": 0.4, "breakout": 0.3, "tsmom": 0.3},
-            "vol_target": 0.10,
-            "use_ema": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_ma_signal(self, close: pd.Series) -> float:
         """Moving average crossover signal in [-1, +1]."""
-        if self.use_ema:
-            fast = ema(close, self.fast_ma)
+        if self.config.use_ema:
+            fast = ema(close, self.config.fast_ma)
         else:
-            fast = sma(close, self.fast_ma)
-        slow = sma(close, self.slow_ma)
+            fast = sma(close, self.config.fast_ma)
+        slow = sma(close, self.config.slow_ma)
 
         # Current values
         fast_val = fast.iloc[-1]
@@ -105,21 +101,25 @@ class TrendFollowingStrategy(Strategy):
         # Clip to [-1, 1] range; use a threshold to scale
         return float(np.clip(spread * 20.0, -1.0, 1.0))
 
-    def _compute_breakout_signal(self, high: pd.Series, low: pd.Series, close: pd.Series) -> float:
+    def _compute_breakout_signal(
+        self, high: pd.Series, low: pd.Series, close: pd.Series
+    ) -> float:
         """Donchian channel breakout signal in [-1, +1]."""
-        if len(high) < self.breakout_window + 1:
+        if len(high) < self.config.breakout_window + 1:
             return 0.0
 
         # Channel based on prior breakout_window days (excluding today)
-        channel_high = high.iloc[-(self.breakout_window + 1):-1].max()
-        channel_low = low.iloc[-(self.breakout_window + 1):-1].min()
+        channel_high = high.iloc[-(self.config.breakout_window + 1) : -1].max()
+        channel_low = low.iloc[-(self.config.breakout_window + 1) : -1].min()
         current_close = close.iloc[-1]
 
         if channel_high == channel_low:
             return 0.0
 
         # Position within channel normalized to [-1, +1]
-        position_in_channel = (current_close - channel_low) / (channel_high - channel_low)
+        position_in_channel = (current_close - channel_low) / (
+            channel_high - channel_low
+        )
 
         if current_close >= channel_high:
             return 1.0  # breakout above
@@ -131,26 +131,26 @@ class TrendFollowingStrategy(Strategy):
 
     def _compute_tsmom_signal(self, close: pd.Series) -> float:
         """Time-series momentum signal in [-1, +1]."""
-        if len(close) < self.momentum_lookback + 1:
+        if len(close) < self.config.momentum_lookback + 1:
             return 0.0
 
         # Cumulative return over the lookback period
-        ret = close.iloc[-1] / close.iloc[-self.momentum_lookback] - 1.0
+        ret = close.iloc[-1] / close.iloc[-self.config.momentum_lookback] - 1.0
 
         if np.isnan(ret):
             return 0.0
 
         # Volatility of returns for normalization
         daily_rets = close.pct_change().dropna()
-        if len(daily_rets) < self.vol_lookback:
+        if len(daily_rets) < self.config.vol_lookback:
             return float(np.sign(ret))
 
-        vol = daily_rets.iloc[-self.vol_lookback:].std() * np.sqrt(252)
+        vol = daily_rets.iloc[-self.config.vol_lookback :].std() * np.sqrt(252)
         if vol == 0 or np.isnan(vol):
             return float(np.sign(ret))
 
         # Risk-adjusted momentum: Sharpe-like ratio
-        annualized_ret = ret * (252 / self.momentum_lookback)
+        annualized_ret = ret * (252 / self.config.momentum_lookback)
         sharpe = annualized_ret / vol
         return float(np.clip(sharpe / 2.0, -1.0, 1.0))
 
@@ -170,11 +170,13 @@ class TrendFollowingStrategy(Strategy):
 
         return {sym: iv / total_inv_vol for sym, iv in inv_vols.items()}
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        weights = self.signal_weights
+        weights = self.config.signal_weights
         w_ma = weights.get("ma", 0.4)
         w_bo = weights.get("breakout", 0.3)
         w_ts = weights.get("tsmom", 0.3)
@@ -184,9 +186,17 @@ class TrendFollowingStrategy(Strategy):
         symbol_composites: dict[str, float] = {}
         symbol_details: dict[str, dict] = {}
 
-        min_len = max(self.slow_ma, self.breakout_window, self.momentum_lookback, self.vol_lookback) + 10
+        min_len = (
+            max(
+                self.config.slow_ma,
+                self.config.breakout_window,
+                self.config.momentum_lookback,
+                self.config.vol_lookback,
+            )
+            + 10
+        )
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
             if df is None or len(df) < min_len:
                 continue
@@ -204,7 +214,7 @@ class TrendFollowingStrategy(Strategy):
             composite = w_ma * ma_sig + w_bo * bo_sig + w_ts * ts_sig
 
             # Annualized volatility
-            vol = historical_volatility(close, window=self.vol_lookback).iloc[-1]
+            vol = historical_volatility(close, window=self.config.vol_lookback).iloc[-1]
             if np.isnan(vol) or vol <= 0:
                 vol = close.pct_change().std() * np.sqrt(252)
             if np.isnan(vol) or vol <= 0:
@@ -225,6 +235,7 @@ class TrendFollowingStrategy(Strategy):
 
         # Second pass: generate signals
         for symbol, composite in symbol_composites.items():
+            symbol = str(symbol)
             if abs(composite) < 0.1:
                 # Signal too weak: no position
                 continue
@@ -234,7 +245,7 @@ class TrendFollowingStrategy(Strategy):
 
             # Position size: vol-target scaling
             # weight = (vol_target / vol) * inv_vol_weight * sign(composite)
-            vol_scalar = self.vol_target / vol if vol > 0 else 0.0
+            vol_scalar = self.config.vol_target / vol if vol > 0 else 0.0
             target_weight = float(composite * vol_scalar * inv_w)
 
             strength = float(np.clip(abs(composite), 0.0, 1.0))
@@ -246,38 +257,46 @@ class TrendFollowingStrategy(Strategy):
 
             details = symbol_details[symbol]
             current_atr = atr(
-                data[symbol]["High"], data[symbol]["Low"], data[symbol]["Close"], self.vol_lookback
+                data[symbol]["High"],
+                data[symbol]["Low"],
+                data[symbol]["Close"],
+                self.config.vol_lookback,
             ).iloc[-1]
 
             current_price = data[symbol]["Close"].iloc[-1]
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=signal_type,
-                strength=strength,
-                target_weight=target_weight,
-                metadata={
-                    **details,
-                    "inverse_vol_weight": float(inv_w),
-                    "vol_scalar": float(vol_scalar),
-                    "strategy_section": "10.4",
-                },
-                stop_loss=(
-                    current_price - 3.0 * current_atr
-                    if composite > 0
-                    else current_price + 3.0 * current_atr
-                ),
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=signal_type,
+                    strength=strength,
+                    target_weight=target_weight,
+                    metadata={
+                        **details,
+                        "inverse_vol_weight": float(inv_w),
+                        "vol_scalar": float(vol_scalar),
+                        "strategy_section": "10.4",
+                    },
+                    stop_loss=(
+                        current_price - 3.0 * current_atr
+                        if composite > 0
+                        else current_price + 3.0 * current_atr
+                    ),
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         lookback = max(
-            self.slow_ma, self.breakout_window, self.momentum_lookback, self.vol_lookback
+            self.config.slow_ma,
+            self.config.breakout_window,
+            self.config.momentum_lookback,
+            self.config.vol_lookback,
         )
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=lookback + 30,
         )

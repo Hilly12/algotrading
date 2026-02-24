@@ -6,14 +6,13 @@ average crossovers.  When the HP trend is rising and a short MA crosses above
 a long MA, go long the currency pair; vice-versa for short signals.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
@@ -28,6 +27,7 @@ def _hp_filter(series: pd.Series, lamb: float = 1600.0) -> tuple[pd.Series, pd.S
     """
     try:
         from statsmodels.tsa.filters.hp_filter import hpfilter
+
         cycle, trend = hpfilter(series.dropna(), lamb=lamb)
         return trend, cycle
     except ImportError:
@@ -52,7 +52,9 @@ def _hp_filter(series: pd.Series, lamb: float = 1600.0) -> tuple[pd.Series, pd.S
             trend_vals = spsolve(e + lamb * d2.T @ d2, y)
         except ImportError:
             # Ultimate fallback: exponential moving average as proxy
-            trend_vals = pd.Series(y).ewm(span=max(int(np.sqrt(lamb)), 10)).mean().values
+            trend_vals = (
+                pd.Series(y).ewm(span=max(int(np.sqrt(lamb)), 10)).mean().values
+            )
 
         idx = series.dropna().index
         trend = pd.Series(trend_vals, index=idx, name="trend")
@@ -60,7 +62,15 @@ def _hp_filter(series: pd.Series, lamb: float = 1600.0) -> tuple[pd.Series, pd.S
         return trend, cycle
 
 
-class HPFilterMovingAverageStrategy(Strategy):
+class HPFilterMovingAverageStrategyConfig(Config):
+    symbols: list[str]
+    short_window: int = 20
+    long_window: int = 50
+    hp_lambda: float = 14400.0
+    trend_slope_window: int = 5
+
+
+class HPFilterMovingAverageStrategy(Strategy[HPFilterMovingAverageStrategyConfig]):
     """FX Moving Average with HP filter (Section 8.1).
 
     1. Apply the Hodrick-Prescott filter to the close price to extract the
@@ -87,43 +97,38 @@ class HPFilterMovingAverageStrategy(Strategy):
     name: str = "FX HP-Filter Moving Average (8.1)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_window": 20,
-            "long_window": 50,
-            "hp_lambda": 14400.0,
-            "trend_slope_window": 5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.long_window + self.trend_slope_window + 10:
+            if (
+                df is None
+                or len(df)
+                < self.config.long_window + self.config.trend_slope_window + 10
+            ):
                 continue
 
             close = df["Close"].dropna()
-            if len(close) < self.long_window + 10:
+            if len(close) < self.config.long_window + 10:
                 continue
 
             # HP filter to extract trend
-            trend, _ = _hp_filter(close, lamb=self.hp_lambda)
+            trend, _ = _hp_filter(close, lamb=self.config.hp_lambda)
 
             # Trend direction: slope of the trend over the last N days
-            if len(trend) < self.trend_slope_window + 1:
+            if len(trend) < self.config.trend_slope_window + 1:
                 continue
-            trend_slope = trend.iloc[-1] - trend.iloc[-self.trend_slope_window]
+            trend_slope = trend.iloc[-1] - trend.iloc[-self.config.trend_slope_window]
             trend_rising = trend_slope > 0
             trend_falling = trend_slope < 0
 
             # Moving averages
-            short_ma = close.rolling(self.short_window).mean()
-            long_ma = close.rolling(self.long_window).mean()
+            short_ma = close.rolling(self.config.short_window).mean()
+            long_ma = close.rolling(self.config.long_window).mean()
 
             if short_ma.iloc[-1] is np.nan or long_ma.iloc[-1] is np.nan:
                 continue
@@ -132,7 +137,9 @@ class HPFilterMovingAverageStrategy(Strategy):
             short_below_long = short_ma.iloc[-1] < long_ma.iloc[-1]
 
             # Crossover detection: check if previous bar was opposite
-            prev_short_above = short_ma.iloc[-2] > long_ma.iloc[-2] if len(short_ma) > 1 else None
+            prev_short_above = (
+                short_ma.iloc[-2] > long_ma.iloc[-2] if len(short_ma) > 1 else None
+            )
 
             # Signal strength from the magnitude of divergence
             ma_spread = abs(short_ma.iloc[-1] - long_ma.iloc[-1]) / long_ma.iloc[-1]
@@ -142,39 +149,47 @@ class HPFilterMovingAverageStrategy(Strategy):
                 # Crossover (freshly crossed) gets higher strength
                 if prev_short_above is not None and not prev_short_above:
                     strength = min(strength + 0.2, 1.0)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    metadata={
-                        "hp_trend_slope": float(trend_slope),
-                        "short_ma": float(short_ma.iloc[-1]),
-                        "long_ma": float(long_ma.iloc[-1]),
-                        "crossover": bool(prev_short_above is not None and not prev_short_above),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        metadata={
+                            "hp_trend_slope": float(trend_slope),
+                            "short_ma": float(short_ma.iloc[-1]),
+                            "long_ma": float(long_ma.iloc[-1]),
+                            "crossover": bool(
+                                prev_short_above is not None and not prev_short_above
+                            ),
+                        },
+                    )
+                )
             elif trend_falling and short_below_long:
                 if prev_short_above is not None and prev_short_above:
                     strength = min(strength + 0.2, 1.0)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    metadata={
-                        "hp_trend_slope": float(trend_slope),
-                        "short_ma": float(short_ma.iloc[-1]),
-                        "long_ma": float(long_ma.iloc[-1]),
-                        "crossover": bool(prev_short_above is not None and prev_short_above),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        metadata={
+                            "hp_trend_slope": float(trend_slope),
+                            "short_ma": float(short_ma.iloc[-1]),
+                            "long_ma": float(long_ma.iloc[-1]),
+                            "crossover": bool(
+                                prev_short_above is not None and prev_short_above
+                            ),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.long_window + self.trend_slope_window + 60,
+            lookback_days=self.config.long_window + self.config.trend_slope_window + 60,
         )

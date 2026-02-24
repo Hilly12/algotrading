@@ -12,37 +12,47 @@ import logging
 
 from algotrading import (
     LiveTrader,
-    YahooDataProvider,
-    SimulatedBroker,
     RiskLimits,
     Signal,
+    SimulatedBroker,
+    YahooDataProvider,
 )
 from algotrading.core.position import Trade
-from algotrading.strategies.stocks.moving_average import TwoMAStrategy
+from algotrading.strategies.stocks.moving_average import (
+    TwoMAStrategy,
+    TwoMAStrategyConfig,
+)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s"
+)
 
 
 def on_signal(signal: Signal):
     """Callback when a signal is generated."""
-    print(f"  SIGNAL: {signal.signal_type.value} {signal.symbol} "
-          f"(strength={signal.strength:.2f})")
+    print(
+        f"  SIGNAL: {signal.signal_type.value} {signal.symbol} "
+        f"(strength={signal.strength:.2f})"
+    )
 
 
 def on_trade(trade: Trade):
     """Callback when a trade is executed."""
-    print(f"  TRADE: {trade.side.value} {trade.quantity} {trade.symbol} "
-          f"@ ${trade.price:.2f}")
+    print(
+        f"  TRADE: {trade.side.value} {trade.quantity} {trade.symbol} "
+        f"@ ${trade.price:.2f}"
+    )
 
 
 async def main():
     symbols = ["AAPL", "MSFT", "GOOGL", "AMZN", "NVDA"]
 
-    strategy = TwoMAStrategy(
+    config = TwoMAStrategyConfig(
         symbols=symbols,
         fast_window=20,
         slow_window=50,
     )
+    strategy = TwoMAStrategy(config)
 
     data_provider = YahooDataProvider()
 
@@ -72,7 +82,7 @@ async def main():
     print("Starting live trader in PAPER mode...")
     print(f"Strategy: {strategy.name}")
     print(f"Symbols: {symbols}")
-    print(f"Poll interval: 60 seconds")
+    print("Poll interval: 60 seconds")
     print("Press Ctrl+C to stop.\n")
 
     try:

@@ -8,20 +8,25 @@ Implements:
   return while maintaining required liquidity buffers.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class REPOStrategy(Strategy):
+class REPOStrategyConfig(Config):
+    symbols: list[str]
+    min_spread_bps: float = 5.0
+    max_tenor_days: int = 30
+    target_cash_pct: float = 0.10
+
+
+class REPOStrategy(Strategy[REPOStrategyConfig]):
     """REPO/Reverse Repo Strategy (Section 17.4).
 
     Trade based on differentials between repo rates, reverse repo rates,
@@ -58,17 +63,9 @@ class REPOStrategy(Strategy):
     name: str = "REPO Strategy (17.4)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "min_spread_bps": 5.0,
-            "max_tenor_days": 30,
-            "target_cash_pct": 0.10,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -88,59 +85,65 @@ class REPOStrategy(Strategy):
 
         # Strategy 1: GC repo vs. benchmark arbitrage
         spread_bps = (gc_rate - benchmark) * 10000
-        min_spread = self.min_spread_bps
+        min_spread = self.config.min_spread_bps
 
         if spread_bps > min_spread:
             # Repo rate premium: lend cash at GC rate (reverse repo)
             strength = float(min(spread_bps / 20.0, 1.0))
-            signals.append(Signal(
-                timestamp=now,
-                symbol="GC_REPO",
-                signal_type=SignalType.LONG,  # "Long" = lend cash
-                strength=strength,
-                metadata={
-                    "strategy": "reverse_repo_lending",
-                    "gc_rate": float(gc_rate),
-                    "benchmark": float(benchmark),
-                    "spread_bps": float(spread_bps),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol="GC_REPO",
+                    signal_type=SignalType.LONG,  # "Long" = lend cash
+                    strength=strength,
+                    metadata={
+                        "strategy": "reverse_repo_lending",
+                        "gc_rate": float(gc_rate),
+                        "benchmark": float(benchmark),
+                        "spread_bps": float(spread_bps),
+                    },
+                )
+            )
         elif spread_bps < -min_spread:
             # GC below benchmark: borrow via repo, invest at benchmark
             strength = float(min(abs(spread_bps) / 20.0, 1.0))
-            signals.append(Signal(
-                timestamp=now,
-                symbol="GC_REPO",
-                signal_type=SignalType.SHORT,  # "Short" = borrow via repo
-                strength=strength,
-                metadata={
-                    "strategy": "repo_borrowing",
-                    "gc_rate": float(gc_rate),
-                    "benchmark": float(benchmark),
-                    "spread_bps": float(spread_bps),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol="GC_REPO",
+                    signal_type=SignalType.SHORT,  # "Short" = borrow via repo
+                    strength=strength,
+                    metadata={
+                        "strategy": "repo_borrowing",
+                        "gc_rate": float(gc_rate),
+                        "benchmark": float(benchmark),
+                        "spread_bps": float(spread_bps),
+                    },
+                )
+            )
 
         # Strategy 2: RRP facility vs. alternative overnight rates
         if rrp_rate is not None:
             rrp_spread = (rrp_rate - benchmark) * 10000
             if rrp_spread > min_spread:
                 strength = float(min(rrp_spread / 15.0, 1.0))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol="RRP_FACILITY",
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    metadata={
-                        "strategy": "rrp_facility",
-                        "rrp_rate": float(rrp_rate),
-                        "benchmark": float(benchmark),
-                        "spread_bps": float(rrp_spread),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol="RRP_FACILITY",
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        metadata={
+                            "strategy": "rrp_facility",
+                            "rrp_rate": float(rrp_rate),
+                            "benchmark": float(benchmark),
+                            "spread_bps": float(rrp_spread),
+                        },
+                    )
+                )
 
         # Strategy 3: Special repo opportunities
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             special_rate = special_rates.get(symbol)
             if special_rate is None:
                 continue
@@ -150,31 +153,40 @@ class REPOStrategy(Strategy):
             specialness = (gc_rate - special_rate) * 10000
             if specialness > min_spread:
                 strength = float(min(specialness / 30.0, 1.0))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    metadata={
-                        "strategy": "special_repo",
-                        "special_rate": float(special_rate),
-                        "gc_rate": float(gc_rate),
-                        "specialness_bps": float(specialness),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        metadata={
+                            "strategy": "special_repo",
+                            "special_rate": float(special_rate),
+                            "gc_rate": float(gc_rate),
+                            "specialness_bps": float(specialness),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"repo_data": True},
         )
 
 
-class LiquidityManagementStrategy(Strategy):
+class LiquidityManagementStrategyConfig(Config):
+    symbols: list[str]
+    min_cash_reserve: float = 0.20
+    max_single_exposure: float = 0.30
+    credit_quality_min: float = 4.0
+
+
+class LiquidityManagementStrategy(Strategy[LiquidityManagementStrategyConfig]):
     """Liquidity Management (Section 17.3).
 
     Optimize cash allocation across short-term instruments (T-bills, money
@@ -202,17 +214,9 @@ class LiquidityManagementStrategy(Strategy):
     name: str = "Liquidity Management (17.3)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "min_cash_reserve": 0.20,
-            "max_single_exposure": 0.30,
-            "credit_quality_min": 4.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -224,15 +228,14 @@ class LiquidityManagementStrategy(Strategy):
 
         # Score each instrument: yield adjusted for liquidity and credit
         scores: dict[str, float] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             info = instrument_data.get(symbol, {})
             ytm = info.get("yield", 0)
             maturity_days = info.get("maturity_days", 1)
             credit = info.get("credit_quality", 5.0)
-            liquidity = info.get("liquidity_score", 0.5)
 
             # Filter by credit quality
-            if credit > self.credit_quality_min:
+            if credit > self.config.credit_quality_min:
                 continue
 
             # Composite score: yield * liquidity penalty * credit bonus
@@ -245,39 +248,40 @@ class LiquidityManagementStrategy(Strategy):
             return signals
 
         # Rank and allocate
-        total_investable = 1.0 - self.min_cash_reserve
+        total_investable = 1.0 - self.config.min_cash_reserve
         score_series = pd.Series(scores)
         ranks = score_series.rank(ascending=False)
 
         # Allocate proportional to rank, capped at max_single_exposure
-        n = len(scores)
         rank_weights = 1.0 / ranks
         raw_weights = rank_weights / rank_weights.sum() * total_investable
 
         for symbol in scores:
-            weight = float(min(raw_weights[symbol], self.max_single_exposure))
+            weight = float(min(raw_weights[symbol], self.config.max_single_exposure))
             info = instrument_data.get(symbol, {})
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=float(min(scores[symbol] / 0.05, 1.0)),
-                target_weight=weight,
-                metadata={
-                    "strategy": "liquidity_management",
-                    "score": float(scores[symbol]),
-                    "yield": float(info.get("yield", 0)),
-                    "maturity_days": int(info.get("maturity_days", 0)),
-                    "credit_quality": float(info.get("credit_quality", 0)),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=float(min(scores[symbol] / 0.05, 1.0)),
+                    target_weight=weight,
+                    metadata={
+                        "strategy": "liquidity_management",
+                        "score": float(scores[symbol]),
+                        "yield": float(info.get("yield", 0)),
+                        "maturity_days": int(info.get("maturity_days", 0)),
+                        "credit_quality": float(info.get("credit_quality", 0)),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=7,
             extra={"instrument_data": True},

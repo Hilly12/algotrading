@@ -13,8 +13,6 @@ fair value and reducing expected returns. Conversely, negative-skew assets
 with higher expected returns. This strategy harvests the skewness risk premium.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
@@ -22,13 +20,23 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.statistics import rank_percentile
 
 
-class SkewnessPremiumStrategy(Strategy):
+class SkewnessPremiumStrategyConfig(Config):
+    symbols: list[str]
+    lookback: int = 126
+    long_pct: float = 0.2
+    short_pct: float = 0.8
+    use_robust: bool = False
+    min_observations: int = 60
+    smoothing: int = 5
+
+
+class SkewnessPremiumStrategy(Strategy[SkewnessPremiumStrategyConfig]):
     """Skewness premium strategy (Section 9.5).
 
     For each commodity, computes the skewness of returns over a lookback period:
@@ -63,26 +71,13 @@ class SkewnessPremiumStrategy(Strategy):
     name: str = "Skewness Premium (9.5)"
     asset_classes: list[AssetClass] = [AssetClass.COMMODITY]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "lookback": 126,
-            "long_pct": 0.2,
-            "short_pct": 0.8,
-            "use_robust": False,
-            "min_observations": 60,
-            "smoothing": 5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_skewness(self, returns: pd.Series) -> float | None:
         """Compute skewness of a return series."""
         clean = returns.dropna()
-        if len(clean) < self.min_observations:
+        if len(clean) < self.config.min_observations:
             return None
 
-        if self.use_robust:
+        if self.config.use_robust:
             # Quantile-based (Bowley) skewness: robust to outliers
             q25 = clean.quantile(0.25)
             q50 = clean.quantile(0.50)
@@ -97,38 +92,43 @@ class SkewnessPremiumStrategy(Strategy):
             skew = stats.skew(clean.values, bias=False)
             return float(skew) if not np.isnan(skew) else None
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         skew_scores: dict[str, float] = {}
         skew_details: dict[str, dict] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.lookback + 5:
+            if df is None or len(df) < self.config.lookback + 5:
                 continue
 
             close = df["Close"]
             returns = close.pct_change().dropna()
 
-            if len(returns) < self.lookback:
+            if len(returns) < self.config.lookback:
                 continue
 
             # Compute rolling skewness over the lookback window
-            window_returns = returns.iloc[-self.lookback:]
+            window_returns = returns.iloc[-self.config.lookback :]
             skew = self._compute_skewness(window_returns)
 
             if skew is None:
                 continue
 
             # Optional smoothing: compute multiple rolling estimates and average
-            if self.smoothing > 1 and len(returns) >= self.lookback + self.smoothing:
+            if (
+                self.config.smoothing > 1
+                and len(returns) >= self.config.lookback + self.config.smoothing
+            ):
                 rolling_skews = []
-                for i in range(self.smoothing):
+                for i in range(self.config.smoothing):
                     offset = i
                     end = len(returns) - offset
-                    start = end - self.lookback
+                    start = end - self.config.lookback
                     if start < 0:
                         break
                     s = self._compute_skewness(returns.iloc[start:end])
@@ -160,56 +160,65 @@ class SkewnessPremiumStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         # Note: we LONG negative-skew (low rank) and SHORT positive-skew (high rank)
-        n_long = max(1, int((ranks <= self.long_pct).sum()))
-        n_short = max(1, int((ranks >= self.short_pct).sum()))
+        n_long = max(1, int((ranks <= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks >= self.config.short_pct).sum()))
 
         for symbol, pct_rank in ranks.items():
+            symbol = str(symbol)
             details = skew_details[symbol]
             skew = skew_scores[symbol]
 
-            if pct_rank <= self.long_pct:
+            if pct_rank <= self.config.long_pct:
                 # Most negative skew: LONG (harvest negative skewness premium)
-                strength = float((self.long_pct - pct_rank) / self.long_pct)
+                strength = float(
+                    (self.config.long_pct - pct_rank) / self.config.long_pct
+                )
                 weight = 1.0 / n_long
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        **details,
-                        "percentile_rank": float(pct_rank),
-                        "signal": "negative_skew_long",
-                        "strategy_section": "9.5",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            **details,
+                            "percentile_rank": float(pct_rank),
+                            "signal": "negative_skew_long",
+                            "strategy_section": "9.5",
+                        },
+                    )
+                )
 
-            elif pct_rank >= self.short_pct:
+            elif pct_rank >= self.config.short_pct:
                 # Most positive skew: SHORT (positive-skew assets are overpriced)
-                strength = float((pct_rank - self.short_pct) / (1.0 - self.short_pct))
+                strength = float(
+                    (pct_rank - self.config.short_pct) / (1.0 - self.config.short_pct)
+                )
                 weight = -1.0 / n_short
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        **details,
-                        "percentile_rank": float(pct_rank),
-                        "signal": "positive_skew_short",
-                        "strategy_section": "9.5",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            **details,
+                            "percentile_rank": float(pct_rank),
+                            "signal": "positive_skew_short",
+                            "strategy_section": "9.5",
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + self.smoothing + 30,
+            lookback_days=self.config.lookback + self.config.smoothing + 30,
         )

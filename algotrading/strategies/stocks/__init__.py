@@ -5,39 +5,39 @@ mean reversion, moving averages, technical patterns, pairs trading, statistical
 arbitrage, event-driven, machine-learning, and market-making strategies.
 """
 
-from algotrading.strategies.stocks.momentum import (
-    PriceMomentumStrategy,
-    EarningsMomentumStrategy,
-    ResidualMomentumStrategy,
-)
-from algotrading.strategies.stocks.value import ValueStrategy
+from algotrading.strategies.stocks.event_driven import MergerArbStrategy
 from algotrading.strategies.stocks.low_vol import (
-    LowVolatilityStrategy,
     ImpliedVolStrategy,
+    LowVolatilityStrategy,
     MultifactorPortfolioStrategy,
 )
+from algotrading.strategies.stocks.market_making import MarketMakingStrategy
 from algotrading.strategies.stocks.mean_reversion import (
-    MeanReversionSingleCluster,
     MeanReversionMultiCluster,
+    MeanReversionSingleCluster,
     MeanReversionWeightedRegression,
+)
+from algotrading.strategies.stocks.ml_knn import KNNStrategy
+from algotrading.strategies.stocks.momentum import (
+    EarningsMomentumStrategy,
+    PriceMomentumStrategy,
+    ResidualMomentumStrategy,
 )
 from algotrading.strategies.stocks.moving_average import (
     SingleMAStrategy,
-    TwoMAStrategy,
     ThreeMAStrategy,
-)
-from algotrading.strategies.stocks.technical import (
-    SupportResistanceStrategy,
-    ChannelBreakoutStrategy,
+    TwoMAStrategy,
 )
 from algotrading.strategies.stocks.pairs import PairsTradingStrategy
-from algotrading.strategies.stocks.event_driven import MergerArbStrategy
-from algotrading.strategies.stocks.ml_knn import KNNStrategy
 from algotrading.strategies.stocks.stat_arb import (
-    StatArbOptimizationStrategy,
     AlphaCombinationStrategy,
+    StatArbOptimizationStrategy,
 )
-from algotrading.strategies.stocks.market_making import MarketMakingStrategy
+from algotrading.strategies.stocks.technical import (
+    ChannelBreakoutStrategy,
+    SupportResistanceStrategy,
+)
+from algotrading.strategies.stocks.value import ValueStrategy
 
 __all__ = [
     # Momentum (3.1, 3.2, 3.7)

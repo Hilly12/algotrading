@@ -8,24 +8,35 @@ Implements:
   ETFs that track the same index using a bid/ask threshold kappa.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from pydantic import computed_field
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-
 
 # ---------------------------------------------------------------------------
 # Section 6.2 -- Cash-and-Carry (Index Futures Arbitrage)
 # ---------------------------------------------------------------------------
 
-class CashAndCarryArbitrage(Strategy):
+
+class CashAndCarryArbitrageConfig(Config):
+    symbols: list[str]
+    spot_symbol: str = "SPY"
+    futures_symbol: str = "ES=F"
+    risk_free_rate: float = 0.05
+    dividend_yield: float = 0.015
+    time_to_expiry: float = 0.25
+    transaction_cost_bps: float = 5.0
+    notional_weight: float = 1.0
+
+
+class CashAndCarryArbitrage(Strategy[CashAndCarryArbitrageConfig]):
     """Cash-and-carry index futures arbitrage (Section 6.2).
 
     Computes the theoretical fair value of an index future:
@@ -70,34 +81,22 @@ class CashAndCarryArbitrage(Strategy):
     name: str = "Cash-and-Carry Arbitrage (6.2)"
     asset_classes: list[AssetClass] = [AssetClass.INDEX, AssetClass.FUTURE]
 
-    def __init__(self, symbols: list[str] | None = None, **params: Any) -> None:
-        self.symbols = symbols or []
-        defaults = {
-            "spot_symbol": "SPY",
-            "futures_symbol": "ES=F",
-            "risk_free_rate": 0.05,
-            "dividend_yield": 0.015,
-            "time_to_expiry": 0.25,
-            "transaction_cost_bps": 5.0,
-            "notional_weight": 1.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _fair_value(self, spot: float) -> float:
         """Compute theoretical futures fair value."""
-        r = self.risk_free_rate
-        q = self.dividend_yield
-        T = self.time_to_expiry
+        r = self.config.risk_free_rate
+        q = self.config.dividend_yield
+        T = self.config.time_to_expiry
         # F* = S * exp((r - q) * T)
         return spot * np.exp((r - q) * T)
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        spot_df = data.get(self.spot_symbol)
-        futures_df = data.get(self.futures_symbol)
+        spot_df = data.get(self.config.spot_symbol)
+        futures_df = data.get(self.config.futures_symbol)
 
         if spot_df is None or futures_df is None:
             return signals
@@ -110,7 +109,7 @@ class CashAndCarryArbitrage(Strategy):
         fair_value = self._fair_value(spot_price)
         basis = futures_price - fair_value
         basis_bps = (basis / spot_price) * 10_000
-        cost_bps = self.transaction_cost_bps
+        cost_bps = self.config.transaction_cost_bps
 
         # Strength proportional to how far basis exceeds cost
         excess_bps = abs(basis_bps) - cost_bps
@@ -119,70 +118,81 @@ class CashAndCarryArbitrage(Strategy):
             # Futures expensive relative to fair value -> cash-and-carry
             # Buy spot, short futures
             strength = min(1.0, excess_bps / 20.0)
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.spot_symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                target_weight=self.notional_weight,
-                metadata={
-                    "basis_bps": float(basis_bps),
-                    "fair_value": fair_value,
-                    "futures_price": futures_price,
-                    "trade_type": "cash_and_carry",
-                },
-            ))
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.futures_symbol,
-                signal_type=SignalType.SHORT,
-                strength=strength,
-                target_weight=-self.notional_weight,
-                metadata={
-                    "basis_bps": float(basis_bps),
-                    "fair_value": fair_value,
-                    "futures_price": futures_price,
-                    "trade_type": "cash_and_carry",
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.spot_symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    target_weight=self.config.notional_weight,
+                    metadata={
+                        "basis_bps": float(basis_bps),
+                        "fair_value": fair_value,
+                        "futures_price": futures_price,
+                        "trade_type": "cash_and_carry",
+                    },
+                )
+            )
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.futures_symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=strength,
+                    target_weight=-self.config.notional_weight,
+                    metadata={
+                        "basis_bps": float(basis_bps),
+                        "fair_value": fair_value,
+                        "futures_price": futures_price,
+                        "trade_type": "cash_and_carry",
+                    },
+                )
+            )
 
         elif basis_bps < -cost_bps:
             # Futures cheap relative to fair value -> reverse cash-and-carry
             # Short spot, buy futures
             strength = min(1.0, excess_bps / 20.0)
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.spot_symbol,
-                signal_type=SignalType.SHORT,
-                strength=strength,
-                target_weight=-self.notional_weight,
-                metadata={
-                    "basis_bps": float(basis_bps),
-                    "fair_value": fair_value,
-                    "futures_price": futures_price,
-                    "trade_type": "reverse_cash_and_carry",
-                },
-            ))
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.futures_symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                target_weight=self.notional_weight,
-                metadata={
-                    "basis_bps": float(basis_bps),
-                    "fair_value": fair_value,
-                    "futures_price": futures_price,
-                    "trade_type": "reverse_cash_and_carry",
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.spot_symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=strength,
+                    target_weight=-self.config.notional_weight,
+                    metadata={
+                        "basis_bps": float(basis_bps),
+                        "fair_value": fair_value,
+                        "futures_price": futures_price,
+                        "trade_type": "reverse_cash_and_carry",
+                    },
+                )
+            )
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.futures_symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    target_weight=self.config.notional_weight,
+                    metadata={
+                        "basis_bps": float(basis_bps),
+                        "fair_value": fair_value,
+                        "futures_price": futures_price,
+                        "trade_type": "reverse_cash_and_carry",
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
-        all_symbols = list(set(
-            self.symbols + [self.spot_symbol, self.futures_symbol]
-        ))
+        all_symbols = list(
+            set(
+                self.config.symbols
+                + [self.config.spot_symbol, self.config.futures_symbol]
+            )
+        )
         return DataRequirements(
             symbols=all_symbols,
             timeframe=Timeframe.DAILY,
@@ -194,7 +204,22 @@ class CashAndCarryArbitrage(Strategy):
 # Section 6.4 -- Intraday ETF Arbitrage
 # ---------------------------------------------------------------------------
 
-class IntradayETFArbitrage(Strategy):
+
+class IntradayETFArbitrageConfig(Config):
+    etf_a: str
+    etf_b: str
+    hedge_ratio: float = 1.0
+    kappa: float = 2.0
+    exit_zscore: float = 0.5
+    lookback: int = 60
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.etf_a, self.etf_b]
+
+
+class IntradayETFArbitrage(Strategy[IntradayETFArbitrageConfig]):
     """Intraday ETF pair arbitrage (Section 6.4).
 
     When two ETFs track the same underlying index (e.g. SPY vs. IVV, or
@@ -234,45 +259,32 @@ class IntradayETFArbitrage(Strategy):
     name: str = "Intraday ETF Arbitrage (6.4)"
     asset_classes: list[AssetClass] = [AssetClass.ETF, AssetClass.INDEX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "etf_a": symbols[0] if len(symbols) >= 1 else "",
-            "etf_b": symbols[1] if len(symbols) >= 2 else "",
-            "hedge_ratio": 1.0,
-            "kappa": 2.0,
-            "exit_zscore": 0.5,
-            "lookback": 60,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        df_a = data.get(self.etf_a)
-        df_b = data.get(self.etf_b)
+        df_a = data.get(self.config.etf_a)
+        df_b = data.get(self.config.etf_b)
 
         if df_a is None or df_b is None:
             return signals
-        if len(df_a) < self.lookback + 1 or len(df_b) < self.lookback + 1:
+        if len(df_a) < self.config.lookback + 1 or len(df_b) < self.config.lookback + 1:
             return signals
 
         close_a = df_a["Close"]
         close_b = df_b["Close"]
 
         # Align the two series by index
-        aligned = pd.concat(
-            [close_a.rename("A"), close_b.rename("B")], axis=1
-        ).dropna()
+        aligned = pd.concat([close_a.rename("A"), close_b.rename("B")], axis=1).dropna()
 
-        if len(aligned) < self.lookback + 1:
+        if len(aligned) < self.config.lookback + 1:
             return signals
 
-        spread = aligned["A"] - self.hedge_ratio * aligned["B"]
-        rolling_mean = spread.rolling(self.lookback).mean()
-        rolling_std = spread.rolling(self.lookback).std()
+        spread = aligned["A"] - self.config.hedge_ratio * aligned["B"]
+        rolling_mean = spread.rolling(self.config.lookback).mean()
+        rolling_std = spread.rolling(self.config.lookback).std()
 
         # Current z-score
         current_std = rolling_std.iloc[-1]
@@ -281,87 +293,101 @@ class IntradayETFArbitrage(Strategy):
 
         zscore = (spread.iloc[-1] - rolling_mean.iloc[-1]) / current_std
 
-        if abs(zscore) > self.kappa:
+        if abs(zscore) > self.config.kappa:
             # Spread has deviated significantly
-            if zscore > self.kappa:
+            if zscore > self.config.kappa:
                 # Spread is too wide -> sell A, buy B (expect convergence)
-                strength = min(1.0, (abs(zscore) - self.kappa) / self.kappa)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.etf_a,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    target_weight=-0.5,
-                    metadata={
-                        "zscore": float(zscore),
-                        "spread": float(spread.iloc[-1]),
-                        "rolling_mean": float(rolling_mean.iloc[-1]),
-                        "leg": "short_a",
-                    },
-                ))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.etf_b,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    target_weight=0.5 * self.hedge_ratio,
-                    metadata={
-                        "zscore": float(zscore),
-                        "spread": float(spread.iloc[-1]),
-                        "rolling_mean": float(rolling_mean.iloc[-1]),
-                        "leg": "long_b",
-                    },
-                ))
+                strength = min(
+                    1.0, (abs(zscore) - self.config.kappa) / self.config.kappa
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.etf_a,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        target_weight=-0.5,
+                        metadata={
+                            "zscore": float(zscore),
+                            "spread": float(spread.iloc[-1]),
+                            "rolling_mean": float(rolling_mean.iloc[-1]),
+                            "leg": "short_a",
+                        },
+                    )
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.etf_b,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        target_weight=0.5 * self.config.hedge_ratio,
+                        metadata={
+                            "zscore": float(zscore),
+                            "spread": float(spread.iloc[-1]),
+                            "rolling_mean": float(rolling_mean.iloc[-1]),
+                            "leg": "long_b",
+                        },
+                    )
+                )
             else:
                 # zscore < -kappa -> spread is too narrow -> buy A, sell B
-                strength = min(1.0, (abs(zscore) - self.kappa) / self.kappa)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.etf_a,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    target_weight=0.5,
-                    metadata={
-                        "zscore": float(zscore),
-                        "spread": float(spread.iloc[-1]),
-                        "rolling_mean": float(rolling_mean.iloc[-1]),
-                        "leg": "long_a",
-                    },
-                ))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=self.etf_b,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    target_weight=-0.5 * self.hedge_ratio,
-                    metadata={
-                        "zscore": float(zscore),
-                        "spread": float(spread.iloc[-1]),
-                        "rolling_mean": float(rolling_mean.iloc[-1]),
-                        "leg": "short_b",
-                    },
-                ))
+                strength = min(
+                    1.0, (abs(zscore) - self.config.kappa) / self.config.kappa
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.etf_a,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        target_weight=0.5,
+                        metadata={
+                            "zscore": float(zscore),
+                            "spread": float(spread.iloc[-1]),
+                            "rolling_mean": float(rolling_mean.iloc[-1]),
+                            "leg": "long_a",
+                        },
+                    )
+                )
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=self.config.etf_b,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        target_weight=-0.5 * self.config.hedge_ratio,
+                        metadata={
+                            "zscore": float(zscore),
+                            "spread": float(spread.iloc[-1]),
+                            "rolling_mean": float(rolling_mean.iloc[-1]),
+                            "leg": "short_b",
+                        },
+                    )
+                )
 
-        elif abs(zscore) < self.exit_zscore:
+        elif abs(zscore) < self.config.exit_zscore:
             # Spread has reverted -- exit any existing position
-            for sym in [self.etf_a, self.etf_b]:
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=sym,
-                    signal_type=SignalType.EXIT,
-                    strength=1.0,
-                    target_weight=0.0,
-                    metadata={
-                        "zscore": float(zscore),
-                        "reason": "spread_reverted",
-                    },
-                ))
+            for sym in [self.config.etf_a, self.config.etf_b]:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=sym,
+                        signal_type=SignalType.EXIT,
+                        strength=1.0,
+                        target_weight=0.0,
+                        metadata={
+                            "zscore": float(zscore),
+                            "reason": "spread_reverted",
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.etf_a, self.etf_b],
+            symbols=[self.config.etf_a, self.config.etf_b],
             timeframe=Timeframe.MINUTE_1,
-            lookback_days=max(5, self.lookback // 390 + 2),  # ~390 bars/day
+            lookback_days=max(5, self.config.lookback // 390 + 2),  # ~390 bars/day
         )

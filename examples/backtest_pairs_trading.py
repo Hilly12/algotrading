@@ -6,27 +6,48 @@ and trade the spread using z-score mean reversion (Section 3.8).
 
 from datetime import datetime
 
-from algotrading import Backtester, YahooDataProvider, RiskLimits
-from algotrading.strategies.stocks.pairs import PairsTradingStrategy
+from algotrading import Backtester, RiskLimits, YahooDataProvider
+from algotrading.strategies.stocks.pairs import (
+    PairsTradingStrategy,
+    PairsTradingStrategyConfig,
+)
 
 
 def main():
     # Universe: tech stocks likely to have cointegrated pairs
     symbols = [
-        "GOOGL", "META", "MSFT", "AAPL", "CRM", "ORCL", "NOW", "ADBE",
-        "INTC", "AMD", "NVDA", "AVGO", "QCOM", "TXN",
-        "JPM", "BAC", "GS", "MS", "C", "WFC",
+        "GOOGL",
+        "META",
+        "MSFT",
+        "AAPL",
+        "CRM",
+        "ORCL",
+        "NOW",
+        "ADBE",
+        "INTC",
+        "AMD",
+        "NVDA",
+        "AVGO",
+        "QCOM",
+        "TXN",
+        "JPM",
+        "BAC",
+        "GS",
+        "MS",
+        "C",
+        "WFC",
     ]
 
-    strategy = PairsTradingStrategy(
+    config = PairsTradingStrategyConfig(
         symbols=symbols,
-        entry_zscore=2.0,
-        exit_zscore=0.5,
-        stop_zscore=4.0,
-        lookback=60,
-        recalibration_interval=63,
+        entry_z=2.0,
+        exit_z=0.5,
+        stop_z=4.0,
+        zscore_window=60,
+        recalibrate_every=63,
         max_pairs=5,
     )
+    strategy = PairsTradingStrategy(config)
 
     data_provider = YahooDataProvider()
 
@@ -58,7 +79,9 @@ def main():
     print(f"Total trades: {len(result.trades)}")
 
     try:
-        bench = data_provider.get_bars("SPY", start=datetime(2021, 1, 1), end=datetime(2024, 12, 31))
+        bench = data_provider.get_bars(
+            "SPY", start=datetime(2021, 1, 1), end=datetime(2024, 12, 31)
+        )
         result.plot(benchmark=bench["Close"] if not bench.empty else None)
     except Exception as e:
         print(f"(Plot skipped: {e})")

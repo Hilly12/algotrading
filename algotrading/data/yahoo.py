@@ -31,7 +31,7 @@ class YahooDataProvider(DataProvider):
     """
 
     def __init__(self, cache: bool = True) -> None:
-        self._cache: dict[str, pd.DataFrame] = {} if cache else None
+        self._cache: dict[str, pd.DataFrame] | None = {} if cache else None
 
     def get_bars(
         self,
@@ -89,7 +89,9 @@ class YahooDataProvider(DataProvider):
                 result[symbol] = df
         return result
 
-    def get_option_chain(self, symbol: str, expiry: datetime | None = None) -> OptionChain | None:
+    def get_option_chain(
+        self, symbol: str, expiry: datetime | None = None
+    ) -> OptionChain | None:
         ticker = yf.Ticker(symbol)
         try:
             expirations = ticker.options
@@ -101,7 +103,9 @@ class YahooDataProvider(DataProvider):
 
         if expiry:
             target = expiry.strftime("%Y-%m-%d")
-            exp_str = min(expirations, key=lambda e: abs(pd.Timestamp(e) - pd.Timestamp(target)))
+            exp_str = min(
+                expirations, key=lambda e: abs(pd.Timestamp(e) - pd.Timestamp(target))
+            )
         else:
             exp_str = expirations[0]
 

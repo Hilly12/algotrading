@@ -33,7 +33,7 @@ class PerformanceMetrics:
     def summary(self) -> str:
         return (
             f"Performance Summary\n"
-            f"{'='*40}\n"
+            f"{'=' * 40}\n"
             f"Total Return:       {self.total_return:>10.2%}\n"
             f"Annual Return:      {self.annualized_return:>10.2%}\n"
             f"Annual Volatility:  {self.annualized_volatility:>10.2%}\n"
@@ -95,12 +95,20 @@ def compute_metrics(
     # Sharpe ratio
     daily_rf = (1 + risk_free_rate) ** (1 / trading_days) - 1
     excess_returns = daily_returns - daily_rf
-    sharpe = (excess_returns.mean() / daily_returns.std() * np.sqrt(trading_days)) if daily_returns.std() > 0 else 0.0
+    sharpe = (
+        (excess_returns.mean() / daily_returns.std() * np.sqrt(trading_days))
+        if daily_returns.std() > 0
+        else 0.0
+    )
 
     # Sortino ratio
     downside_returns = daily_returns[daily_returns < daily_rf]
     downside_vol = downside_returns.std() if len(downside_returns) > 0 else 0.0
-    sortino = (excess_returns.mean() / downside_vol * np.sqrt(trading_days)) if downside_vol > 0 else 0.0
+    sortino = (
+        (excess_returns.mean() / downside_vol * np.sqrt(trading_days))
+        if downside_vol > 0
+        else 0.0
+    )
 
     # Drawdown
     cumulative = (1 + daily_returns).cumprod()
@@ -155,7 +163,9 @@ def compute_metrics(
             bench = bench_returns.loc[common_idx]
             cov_matrix = np.cov(strat, bench)
             beta = cov_matrix[0, 1] / cov_matrix[1, 1] if cov_matrix[1, 1] > 0 else 0.0
-            alpha = annualized_return - (risk_free_rate + beta * (bench.mean() * trading_days - risk_free_rate))
+            alpha = annualized_return - (
+                risk_free_rate + beta * (bench.mean() * trading_days - risk_free_rate)
+            )
 
     return PerformanceMetrics(
         total_return=total_return,
@@ -169,7 +179,7 @@ def compute_metrics(
         win_rate=win_rate,
         profit_factor=profit_factor,
         total_trades=total_trades,
-        avg_trade_return=avg_trade_return,
+        avg_trade_return=float(avg_trade_return),
         best_trade=best_trade,
         worst_trade=worst_trade,
         exposure_pct=exposure_pct,

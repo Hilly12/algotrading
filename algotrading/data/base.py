@@ -40,7 +40,9 @@ class DataProvider(ABC):
     ) -> dict[str, pd.DataFrame]:
         """Fetch OHLCV bars for multiple symbols."""
 
-    def get_option_chain(self, symbol: str, expiry: datetime | None = None) -> OptionChain | None:
+    def get_option_chain(
+        self, symbol: str, expiry: datetime | None = None
+    ) -> OptionChain | None:
         """Fetch option chain. Override if provider supports options data."""
         return None
 

@@ -6,20 +6,33 @@ Implements:
   (growth / glamour).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import FundamentalData
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class ValueStrategy(Strategy):
+class ValueStrategyConfig(Config):
+    symbols: list[str]
+    value_metric: str = "book_to_market"
+    long_pct: float = 0.9
+    short_pct: float = 0.1
+    composite_weights: dict[str, float] = {
+        "book_to_market": 0.3,
+        "earnings_yield": 0.3,
+        "cash_flow_yield": 0.2,
+        "dividend_yield": 0.1,
+        "sales_to_price": 0.1,
+    }
+
+
+class ValueStrategy(Strategy[ValueStrategyConfig]):
     """Cross-sectional value strategy (Section 3.3).
 
     The canonical value signal is the book-to-market (B/M) ratio.  Stocks with
@@ -53,43 +66,28 @@ class ValueStrategy(Strategy):
     name: str = "Value (3.3)"
     asset_classes: list[AssetClass] = [AssetClass.STOCK]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "value_metric": "book_to_market",
-            "long_pct": 0.9,
-            "short_pct": 0.1,
-            "composite_weights": {
-                "book_to_market": 0.3,
-                "earnings_yield": 0.3,
-                "cash_flow_yield": 0.2,
-                "dividend_yield": 0.1,
-                "sales_to_price": 0.1,
-            },
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
 
     @staticmethod
     def _compute_single_metric(
-        fundamentals: dict[str, dict],
+        fundamentals: dict[str, FundamentalData],
         metric: str,
         symbols: list[str],
     ) -> dict[str, float]:
         """Compute a single value metric for each symbol."""
         scores: dict[str, float] = {}
         for sym in symbols:
-            fdata = fundamentals.get(sym, {})
-            bv = fdata.get("book_value", 0)
-            mcap = fdata.get("market_cap", 0)
-            earnings = fdata.get("earnings", 0)
-            cash_flow = fdata.get("cash_flow", 0)
-            dividends = fdata.get("dividends", 0)
-            sales = fdata.get("sales", 0)
+            if sym not in fundamentals:
+                continue
+            fdata = fundamentals[sym]
+            bv = fdata.book_value
+            mcap = fdata.market_cap
+            earnings = fdata.earnings
+            cash_flow = fdata.cash_flow
+            dividends = fdata.dividends
+            sales = fdata.sales
 
             if mcap <= 0:
                 continue
@@ -112,21 +110,25 @@ class ValueStrategy(Strategy):
     # main logic
     # ------------------------------------------------------------------
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        fundamentals: dict[str, dict] | None = kwargs.get("fundamentals")
+        fundamentals: dict[str, FundamentalData] | None = kwargs.get("fundamentals")
 
         # ---- compute value scores ----
         value_scores: dict[str, float] = {}
 
         if fundamentals:
-            if self.value_metric == "composite":
+            if self.config.value_metric == "composite":
                 # Combine multiple value metrics
                 metric_ranks: dict[str, pd.Series] = {}
-                for metric, weight in self.composite_weights.items():
-                    raw = self._compute_single_metric(fundamentals, metric, self.symbols)
+                for metric, weight in self.config.composite_weights.items():
+                    raw = self._compute_single_metric(
+                        fundamentals, metric, self.config.symbols
+                    )
                     if raw:
                         s = pd.Series(raw)
                         metric_ranks[metric] = s.rank(pct=True) * weight
@@ -135,13 +137,13 @@ class ValueStrategy(Strategy):
                     value_scores = combined.to_dict()
             else:
                 value_scores = self._compute_single_metric(
-                    fundamentals, self.value_metric, self.symbols
+                    fundamentals, self.config.value_metric, self.config.symbols
                 )
         else:
             # Price-based proxy: inverse trailing P/E estimated from price
             # momentum reversal (cheap stocks have low recent returns).
             # A very rough heuristic: 1-year return inversion.
-            for symbol in self.symbols:
+            for symbol in self.config.symbols:
                 df = data.get(symbol)
                 if df is None or len(df) < 252:
                     continue
@@ -157,38 +159,51 @@ class ValueStrategy(Strategy):
         ranks = scores.rank(pct=True)
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
-                weight = 1.0 / max(1, int((ranks >= self.long_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"value_score": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank),
-                              "metric": self.value_metric},
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
-                weight = -1.0 / max(1, int((ranks <= self.short_pct).sum()))
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"value_score": float(scores[symbol]),
-                              "percentile_rank": float(pct_rank),
-                              "metric": self.value_metric},
-                ))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
+                weight = 1.0 / max(1, int((ranks >= self.config.long_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "value_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                            "metric": self.config.value_metric,
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
+                weight = -1.0 / max(1, int((ranks <= self.config.short_pct).sum()))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "value_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                            "metric": self.config.value_metric,
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=252,
             need_fundamentals=True,

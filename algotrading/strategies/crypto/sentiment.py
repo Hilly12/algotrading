@@ -6,20 +6,26 @@ price direction.  Sentiment features are derived from external data
 market microstructure signals (volume spikes, bid-ask patterns).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class NaiveBayesSentimentStrategy(Strategy):
+class NaiveBayesSentimentStrategyConfig(Config):
+    symbols: list[str]
+    train_window: int = 252
+    retrain_interval: int = 21
+    probability_threshold: float = 0.55
+
+
+class NaiveBayesSentimentStrategy(Strategy[NaiveBayesSentimentStrategyConfig]):
     """Naive Bayes Sentiment Crypto Strategy (Section 18.3).
 
     Constructs binary sentiment features from market data and optional
@@ -53,15 +59,8 @@ class NaiveBayesSentimentStrategy(Strategy):
     name: str = "Naive Bayes Sentiment Crypto (18.3)"
     asset_classes: list[AssetClass] = [AssetClass.CRYPTO]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "train_window": 252,
-            "retrain_interval": 21,
-            "probability_threshold": 0.55,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
+    def __init__(self, config: NaiveBayesSentimentStrategyConfig) -> None:
+        super().__init__(config)
         self._models: dict[str, Any] = {}
         self._call_count = 0
 
@@ -143,8 +142,8 @@ class NaiveBayesSentimentStrategy(Strategy):
         X = combined.drop("target", axis=1).values
         y = combined["target"].values
 
-        X_train = X[-self.train_window:]
-        y_train = y[-self.train_window:]
+        X_train = X[-self.config.train_window :]
+        y_train = y[-self.config.train_window :]
 
         if len(X_train) < 50 or len(np.unique(y_train)) < 2:
             return None
@@ -154,16 +153,18 @@ class NaiveBayesSentimentStrategy(Strategy):
 
         return {"model": model, "feature_names": list(features.columns)}
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
         self._call_count += 1
 
         sentiment_data: dict[str, pd.DataFrame] | None = kwargs.get("sentiment_scores")
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.train_window + 60:
+            if df is None or len(df) < self.config.train_window + 60:
                 continue
 
             sentiment_df = None
@@ -173,7 +174,7 @@ class NaiveBayesSentimentStrategy(Strategy):
             # Retrain periodically
             need_retrain = (
                 symbol not in self._models
-                or self._call_count % self.retrain_interval == 0
+                or self._call_count % self.config.retrain_interval == 0
             )
             if need_retrain:
                 result = self._train_model(df, sentiment_df)
@@ -202,41 +203,45 @@ class NaiveBayesSentimentStrategy(Strategy):
             prob_up = float(prob[1]) if len(prob) > 1 else float(prob[0])
             prob_down = 1.0 - prob_up
 
-            if prob_up > self.probability_threshold:
+            if prob_up > self.config.probability_threshold:
                 strength = float((prob_up - 0.5) / 0.5)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    metadata={
-                        "strategy": "naive_bayes_sentiment",
-                        "probability_up": prob_up,
-                        "probability_down": prob_down,
-                        "active_features": int(X_current.sum()),
-                    },
-                ))
-            elif prob_down > self.probability_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        metadata={
+                            "strategy": "naive_bayes_sentiment",
+                            "probability_up": prob_up,
+                            "probability_down": prob_down,
+                            "active_features": int(X_current.sum()),
+                        },
+                    )
+                )
+            elif prob_down > self.config.probability_threshold:
                 strength = float((prob_down - 0.5) / 0.5)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    metadata={
-                        "strategy": "naive_bayes_sentiment",
-                        "probability_up": prob_up,
-                        "probability_down": prob_down,
-                        "active_features": int(X_current.sum()),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        metadata={
+                            "strategy": "naive_bayes_sentiment",
+                            "probability_up": prob_up,
+                            "probability_down": prob_down,
+                            "active_features": int(X_current.sum()),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.train_window + 60,
+            lookback_days=self.config.train_window + 60,
             extra={"sentiment_scores": True},
         )

@@ -34,13 +34,12 @@ Short Iron Butterfly (2.45):
     with sold wings).
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
@@ -49,7 +48,6 @@ from .helpers import (
     find_nearest_to_target,
     get_underlying_price,
     is_high_iv_environment,
-    is_low_iv_environment,
     is_neutral_outlook,
     make_leg,
     make_option_symbol,
@@ -57,12 +55,17 @@ from .helpers import (
     select_strikes_for_butterfly,
 )
 
-
 # ===================================================================
 # 2.40  Long Call Butterfly
 # ===================================================================
 
-class LongCallButterfly(Strategy):
+
+class LongCallButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+
+
+class LongCallButterfly(Strategy[LongCallButterflyConfig]):
     """Long Call Butterfly (Section 2.40).
 
     Legs:
@@ -77,48 +80,86 @@ class LongCallButterfly(Strategy):
     name = "Long Call Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_neutral_outlook(data, self.underlying, threshold=0.04):
+        if not is_neutral_outlook(data, self.config.underlying, threshold=0.04):
             return []
 
-        k1, k2, k3 = select_strikes_for_butterfly(chain, spot, "call", self.wing_offset)
+        k1, k2, k3 = select_strikes_for_butterfly(
+            chain, spot, "call", self.config.wing_offset
+        )
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.LONG, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.SHORT, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.LONG, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
         net_debit = mid_price(k1) - 2 * mid_price(k2) + mid_price(k3)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_call_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "net_debit": net_debit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_call_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "net_debit": net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.40.1  Modified Call Butterfly
 # ===================================================================
 
-class ModifiedCallButterfly(Strategy):
+
+class ModifiedCallButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+    body_bias: float = 0.02
+
+
+class ModifiedCallButterfly(Strategy[ModifiedCallButterflyConfig]):
     """Modified Call Butterfly (Section 2.40.1).
 
     Legs:
@@ -133,54 +174,82 @@ class ModifiedCallButterfly(Strategy):
     name = "Modified Call Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        wing_offset: float = 0.05,
-        body_bias: float = 0.02,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, body_bias=body_bias, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-        self.body_bias = body_bias
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        k1 = find_nearest_to_target(chain, spot * (1 - self.wing_offset), "call")
-        k2 = find_nearest_to_target(chain, spot * (1 + self.body_bias), "call")
-        k3 = find_nearest_to_target(chain, spot * (1 + self.wing_offset), "call")
+        k1 = find_nearest_to_target(chain, spot * (1 - self.config.wing_offset), "call")
+        k2 = find_nearest_to_target(chain, spot * (1 + self.config.body_bias), "call")
+        k3 = find_nearest_to_target(chain, spot * (1 + self.config.wing_offset), "call")
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.LONG, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.SHORT, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.LONG, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
         net_debit = mid_price(k1) - 2 * mid_price(k2) + mid_price(k3)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.5,
-            metadata={"strategy": "modified_call_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "net_debit": net_debit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.5,
+                metadata={
+                    "strategy": "modified_call_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "net_debit": net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.41  Long Put Butterfly
 # ===================================================================
 
-class LongPutButterfly(Strategy):
+
+class LongPutButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+
+
+class LongPutButterfly(Strategy[LongPutButterflyConfig]):
     """Long Put Butterfly (Section 2.41).
 
     Legs:
@@ -195,48 +264,86 @@ class LongPutButterfly(Strategy):
     name = "Long Put Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_neutral_outlook(data, self.underlying, threshold=0.04):
+        if not is_neutral_outlook(data, self.config.underlying, threshold=0.04):
             return []
 
-        k1, k2, k3 = select_strikes_for_butterfly(chain, spot, "put", self.wing_offset)
+        k1, k2, k3 = select_strikes_for_butterfly(
+            chain, spot, "put", self.config.wing_offset
+        )
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.LONG, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.SHORT, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.LONG, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
         net_debit = mid_price(k1) - 2 * mid_price(k2) + mid_price(k3)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={"strategy": "long_put_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "net_debit": net_debit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "long_put_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "net_debit": net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.41.1  Modified Put Butterfly
 # ===================================================================
 
-class ModifiedPutButterfly(Strategy):
+
+class ModifiedPutButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+    body_bias: float = -0.02
+
+
+class ModifiedPutButterfly(Strategy[ModifiedPutButterflyConfig]):
     """Modified Put Butterfly (Section 2.41.1).
 
     Legs:
@@ -251,54 +358,82 @@ class ModifiedPutButterfly(Strategy):
     name = "Modified Put Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        wing_offset: float = 0.05,
-        body_bias: float = -0.02,
-        **params: Any,
-    ) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, body_bias=body_bias, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-        self.body_bias = body_bias
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        k1 = find_nearest_to_target(chain, spot * (1 - self.wing_offset), "put")
-        k2 = find_nearest_to_target(chain, spot * (1 + self.body_bias), "put")
-        k3 = find_nearest_to_target(chain, spot * (1 + self.wing_offset), "put")
+        k1 = find_nearest_to_target(chain, spot * (1 - self.config.wing_offset), "put")
+        k2 = find_nearest_to_target(chain, spot * (1 + self.config.body_bias), "put")
+        k3 = find_nearest_to_target(chain, spot * (1 + self.config.wing_offset), "put")
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.LONG, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.SHORT, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.LONG, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.SHORT,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.LONG,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
         net_debit = mid_price(k1) - 2 * mid_price(k2) + mid_price(k3)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.5,
-            metadata={"strategy": "modified_put_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "net_debit": net_debit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.5,
+                metadata={
+                    "strategy": "modified_put_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "net_debit": net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.42  Short Call Butterfly
 # ===================================================================
 
-class ShortCallButterfly(Strategy):
+
+class ShortCallButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+
+
+class ShortCallButterfly(Strategy[ShortCallButterflyConfig]):
     """Short Call Butterfly (Section 2.42).
 
     Legs:
@@ -314,46 +449,83 @@ class ShortCallButterfly(Strategy):
     name = "Short Call Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        k1, k2, k3 = select_strikes_for_butterfly(chain, spot, "call", self.wing_offset)
+        k1, k2, k3 = select_strikes_for_butterfly(
+            chain, spot, "call", self.config.wing_offset
+        )
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.SHORT, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.LONG, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.SHORT, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.SHORT,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.SHORT,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
         net_credit = mid_price(k1) - 2 * mid_price(k2) + mid_price(k3)
         # Note: for short butterfly net_credit is typically negative (received)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.5,
-            metadata={"strategy": "short_call_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "net_credit": -net_credit, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.5,
+                metadata={
+                    "strategy": "short_call_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "net_credit": -net_credit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.43  Short Put Butterfly
 # ===================================================================
 
-class ShortPutButterfly(Strategy):
+
+class ShortPutButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+
+
+class ShortPutButterfly(Strategy[ShortPutButterflyConfig]):
     """Short Put Butterfly (Section 2.43).
 
     Legs:
@@ -367,44 +539,81 @@ class ShortPutButterfly(Strategy):
     name = "Short Put Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        k1, k2, k3 = select_strikes_for_butterfly(chain, spot, "put", self.wing_offset)
+        k1, k2, k3 = select_strikes_for_butterfly(
+            chain, spot, "put", self.config.wing_offset
+        )
         if k1 is None or k2 is None or k3 is None:
             return []
         if not (k1.strike < k2.strike < k3.strike):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1), SignalType.SHORT, ratio=1.0, price_target=mid_price(k1)),
-            make_leg(make_option_symbol(self.underlying, k2), SignalType.LONG, ratio=2.0, price_target=mid_price(k2)),
-            make_leg(make_option_symbol(self.underlying, k3), SignalType.SHORT, ratio=1.0, price_target=mid_price(k3)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1),
+                SignalType.SHORT,
+                ratio=1.0,
+                price_target=mid_price(k1),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2),
+                SignalType.LONG,
+                ratio=2.0,
+                price_target=mid_price(k2),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3),
+                SignalType.SHORT,
+                ratio=1.0,
+                price_target=mid_price(k3),
+            ),
         ]
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.5,
-            metadata={"strategy": "short_put_butterfly", "K1": k1.strike, "K2": k2.strike, "K3": k3.strike, "spot": spot},
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.5,
+                metadata={
+                    "strategy": "short_put_butterfly",
+                    "K1": k1.strike,
+                    "K2": k2.strike,
+                    "K3": k3.strike,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=60, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=60,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.44  Long Iron Butterfly
 # ===================================================================
 
-class LongIronButterfly(Strategy):
+
+class LongIronButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+    iv_threshold: float = 0.5
+
+
+class LongIronButterfly(Strategy[LongIronButterflyConfig]):
     """Long Iron Butterfly (Section 2.44).
 
     Legs:
@@ -421,58 +630,100 @@ class LongIronButterfly(Strategy):
     name = "Long Iron Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, iv_threshold: float = 0.5, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, iv_threshold=iv_threshold, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_neutral_outlook(data, self.underlying, threshold=0.04):
+        if not is_neutral_outlook(data, self.config.underlying, threshold=0.04):
             return []
-        if not is_high_iv_environment(chain, data, self.underlying, threshold=self.iv_threshold):
+        if not is_high_iv_environment(
+            chain, data, self.config.underlying, threshold=self.config.iv_threshold
+        ):
             return []
 
         k2_call = find_nearest_to_target(chain, spot, "call")
         k2_put = find_nearest_to_target(chain, spot, "put")
-        k1_put = find_nearest_to_target(chain, spot * (1 - self.wing_offset), "put")
-        k3_call = find_nearest_to_target(chain, spot * (1 + self.wing_offset), "call")
+        k1_put = find_nearest_to_target(
+            chain, spot * (1 - self.config.wing_offset), "put"
+        )
+        k3_call = find_nearest_to_target(
+            chain, spot * (1 + self.config.wing_offset), "call"
+        )
 
-        if any(q is None for q in [k1_put, k2_put, k2_call, k3_call]):
+        if k1_put is None or k2_put is None or k2_call is None or k3_call is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1_put), SignalType.LONG, price_target=mid_price(k1_put)),
-            make_leg(make_option_symbol(self.underlying, k2_put), SignalType.SHORT, price_target=mid_price(k2_put)),
-            make_leg(make_option_symbol(self.underlying, k2_call), SignalType.SHORT, price_target=mid_price(k2_call)),
-            make_leg(make_option_symbol(self.underlying, k3_call), SignalType.LONG, price_target=mid_price(k3_call)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_put),
+                SignalType.LONG,
+                price_target=mid_price(k1_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_put),
+                SignalType.SHORT,
+                price_target=mid_price(k2_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_call),
+                SignalType.SHORT,
+                price_target=mid_price(k2_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_call),
+                SignalType.LONG,
+                price_target=mid_price(k3_call),
+            ),
         ]
-        net_credit = mid_price(k2_put) + mid_price(k2_call) - mid_price(k1_put) - mid_price(k3_call)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.SHORT, legs=legs, strength=0.7,
-            metadata={
-                "strategy": "long_iron_butterfly",
-                "K1": k1_put.strike, "K2": k2_call.strike, "K3": k3_call.strike,
-                "net_credit": net_credit, "spot": spot,
-            },
-        )]
+        net_credit = (
+            mid_price(k2_put)
+            + mid_price(k2_call)
+            - mid_price(k1_put)
+            - mid_price(k3_call)
+        )
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "long_iron_butterfly",
+                    "K1": k1_put.strike,
+                    "K2": k2_call.strike,
+                    "K3": k3_call.strike,
+                    "net_credit": net_credit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )
 
 
 # ===================================================================
 # 2.45  Short Iron Butterfly
 # ===================================================================
 
-class ShortIronButterfly(Strategy):
+
+class ShortIronButterflyConfig(Config):
+    underlying: str
+    wing_offset: float = 0.05
+
+
+class ShortIronButterfly(Strategy[ShortIronButterflyConfig]):
     """Short Iron Butterfly (Section 2.45).
 
     Legs:
@@ -489,42 +740,77 @@ class ShortIronButterfly(Strategy):
     name = "Short Iron Butterfly"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(self, underlying: str, wing_offset: float = 0.05, **params: Any) -> None:
-        super().__init__(underlying=underlying, wing_offset=wing_offset, **params)
-        self.underlying = underlying
-        self.wing_offset = wing_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         chain: OptionChain | None = kwargs.get("option_chain")
         if chain is None:
             return []
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         k2_call = find_nearest_to_target(chain, spot, "call")
         k2_put = find_nearest_to_target(chain, spot, "put")
-        k1_put = find_nearest_to_target(chain, spot * (1 - self.wing_offset), "put")
-        k3_call = find_nearest_to_target(chain, spot * (1 + self.wing_offset), "call")
+        k1_put = find_nearest_to_target(
+            chain, spot * (1 - self.config.wing_offset), "put"
+        )
+        k3_call = find_nearest_to_target(
+            chain, spot * (1 + self.config.wing_offset), "call"
+        )
 
-        if any(q is None for q in [k1_put, k2_put, k2_call, k3_call]):
+        if k1_put is None or k2_put is None or k2_call is None or k3_call is None:
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, k1_put), SignalType.SHORT, price_target=mid_price(k1_put)),
-            make_leg(make_option_symbol(self.underlying, k2_put), SignalType.LONG, price_target=mid_price(k2_put)),
-            make_leg(make_option_symbol(self.underlying, k2_call), SignalType.LONG, price_target=mid_price(k2_call)),
-            make_leg(make_option_symbol(self.underlying, k3_call), SignalType.SHORT, price_target=mid_price(k3_call)),
+            make_leg(
+                make_option_symbol(self.config.underlying, k1_put),
+                SignalType.SHORT,
+                price_target=mid_price(k1_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_put),
+                SignalType.LONG,
+                price_target=mid_price(k2_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k2_call),
+                SignalType.LONG,
+                price_target=mid_price(k2_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, k3_call),
+                SignalType.SHORT,
+                price_target=mid_price(k3_call),
+            ),
         ]
-        net_debit = mid_price(k2_put) + mid_price(k2_call) - mid_price(k1_put) - mid_price(k3_call)
-        return [build_signal(
-            underlying=self.underlying, signal_type=SignalType.LONG, legs=legs, strength=0.6,
-            metadata={
-                "strategy": "short_iron_butterfly",
-                "K1": k1_put.strike, "K2": k2_call.strike, "K3": k3_call.strike,
-                "net_debit": net_debit, "spot": spot,
-            },
-        )]
+        net_debit = (
+            mid_price(k2_put)
+            + mid_price(k2_call)
+            - mid_price(k1_put)
+            - mid_price(k3_call)
+        )
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.6,
+                metadata={
+                    "strategy": "short_iron_butterfly",
+                    "K1": k1_put.strike,
+                    "K2": k2_call.strike,
+                    "K3": k3_call.strike,
+                    "net_debit": net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
-        return DataRequirements(symbols=[self.underlying], timeframe=Timeframe.DAILY, lookback_days=252, need_options_chain=True)
+        return DataRequirements(
+            symbols=[self.config.underlying],
+            timeframe=Timeframe.DAILY,
+            lookback_days=252,
+            need_options_chain=True,
+        )

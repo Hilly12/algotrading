@@ -11,13 +11,12 @@ Covered Put (2.3):
     Caps downside profit in exchange for the premium received.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
@@ -26,8 +25,8 @@ from .helpers import (
     get_otm_call,
     get_otm_put,
     get_underlying_price,
-    is_bullish_trend,
     is_bearish_trend,
+    is_bullish_trend,
     is_high_iv_environment,
     make_leg,
     make_option_symbol,
@@ -35,7 +34,13 @@ from .helpers import (
 )
 
 
-class CoveredCall(Strategy):
+class CoveredCallConfig(Config):
+    underlying: str
+    call_offset: float = 0.05
+    iv_threshold: float = 0.0
+
+
+class CoveredCall(Strategy[CoveredCallConfig]):
     """Covered Call (Section 2.2).
 
     Legs:
@@ -55,55 +60,45 @@ class CoveredCall(Strategy):
     name = "Covered Call"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        call_offset: float = 0.05,
-        iv_threshold: float = 0.0,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            call_offset=call_offset,
-            iv_threshold=iv_threshold,
-            **params,
-        )
-        self.underlying = underlying
-        self.call_offset = call_offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         # Entry filter: mildly bullish
-        if not is_bullish_trend(data, self.underlying):
+        if not is_bullish_trend(data, self.config.underlying):
             return []
 
         # Optional IV filter
-        if self.iv_threshold > 0 and not is_high_iv_environment(
-            option_chain, data, self.underlying, threshold=self.iv_threshold
+        if self.config.iv_threshold > 0 and not is_high_iv_environment(
+            option_chain,
+            data,
+            self.config.underlying,
+            threshold=self.config.iv_threshold,
         ):
             return []
 
-        call = get_otm_call(option_chain, spot, offset=self.call_offset)
+        call = get_otm_call(option_chain, spot, offset=self.config.call_offset)
         if call is None:
             return []
 
-        call_sym = make_option_symbol(self.underlying, call)
+        call_sym = make_option_symbol(self.config.underlying, call)
 
         legs = [
-            make_leg(self.underlying, SignalType.LONG, ratio=1.0),
-            make_leg(call_sym, SignalType.SHORT, ratio=1.0, price_target=mid_price(call)),
+            make_leg(self.config.underlying, SignalType.LONG, ratio=1.0),
+            make_leg(
+                call_sym, SignalType.SHORT, ratio=1.0, price_target=mid_price(call)
+            ),
         ]
 
         signal = build_signal(
-            underlying=self.underlying,
+            underlying=self.config.underlying,
             signal_type=SignalType.LONG,
             legs=legs,
             strength=0.7,
@@ -118,14 +113,20 @@ class CoveredCall(Strategy):
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class CoveredPut(Strategy):
+class CoveredPutConfig(Config):
+    underlying: str
+    put_offset: float = 0.05
+    iv_threshold: float = 0.0
+
+
+class CoveredPut(Strategy[CoveredPutConfig]):
     """Covered Put (Section 2.3).
 
     Legs:
@@ -145,54 +146,42 @@ class CoveredPut(Strategy):
     name = "Covered Put"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        put_offset: float = 0.05,
-        iv_threshold: float = 0.0,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            put_offset=put_offset,
-            iv_threshold=iv_threshold,
-            **params,
-        )
-        self.underlying = underlying
-        self.put_offset = put_offset
-        self.iv_threshold = iv_threshold
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
         # Entry filter: bearish trend
-        if not is_bearish_trend(data, self.underlying):
+        if not is_bearish_trend(data, self.config.underlying):
             return []
 
-        if self.iv_threshold > 0 and not is_high_iv_environment(
-            option_chain, data, self.underlying, threshold=self.iv_threshold
+        if self.config.iv_threshold > 0 and not is_high_iv_environment(
+            option_chain,
+            data,
+            self.config.underlying,
+            threshold=self.config.iv_threshold,
         ):
             return []
 
-        put = get_otm_put(option_chain, spot, offset=self.put_offset)
+        put = get_otm_put(option_chain, spot, offset=self.config.put_offset)
         if put is None:
             return []
 
-        put_sym = make_option_symbol(self.underlying, put)
+        put_sym = make_option_symbol(self.config.underlying, put)
 
         legs = [
-            make_leg(self.underlying, SignalType.SHORT, ratio=1.0),
+            make_leg(self.config.underlying, SignalType.SHORT, ratio=1.0),
             make_leg(put_sym, SignalType.SHORT, ratio=1.0, price_target=mid_price(put)),
         ]
 
         signal = build_signal(
-            underlying=self.underlying,
+            underlying=self.config.underlying,
             signal_type=SignalType.SHORT,
             legs=legs,
             strength=0.7,
@@ -207,7 +196,7 @@ class CoveredPut(Strategy):
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,

@@ -9,27 +9,33 @@ Implements:
   to hedge interest rate risk in a bond/fixed-income portfolio.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.volatility import historical_volatility
-from algotrading.indicators.statistics import rolling_correlation
 from algotrading.indicators.regression import ols_regression
-
 
 # ---------------------------------------------------------------------------
 # Section 10.1 -- Optimal Hedge Ratio
 # ---------------------------------------------------------------------------
 
-class OptimalHedgeStrategy(Strategy):
+
+class OptimalHedgeStrategyConfig(Config):
+    symbols: list[str]
+    contract_size: float = 1.0
+    portfolio_value: float = 1_000_000.0
+    vol_window: int = 60
+    corr_window: int = 60
+    rebalance_threshold: float = 0.05
+
+
+class OptimalHedgeStrategy(Strategy[OptimalHedgeStrategyConfig]):
     """Optimal hedge ratio strategy (Section 10.1).
 
     Computes the minimum-variance hedge ratio:
@@ -64,27 +70,17 @@ class OptimalHedgeStrategy(Strategy):
     name: str = "Optimal Hedge Ratio (10.1)"
     asset_classes: list[AssetClass] = [AssetClass.FUTURE]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "contract_size": 1.0,
-            "portfolio_value": 1_000_000.0,
-            "vol_window": 60,
-            "corr_window": 60,
-            "rebalance_threshold": 0.05,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        if len(self.symbols) < 2:
+        if len(self.config.symbols) < 2:
             return signals
 
-        spot_sym = self.symbols[0]
-        fut_sym = self.symbols[1]
+        spot_sym = self.config.symbols[0]
+        fut_sym = self.config.symbols[1]
 
         spot_df = data.get(spot_sym)
         fut_df = data.get(fut_sym)
@@ -92,7 +88,7 @@ class OptimalHedgeStrategy(Strategy):
         if spot_df is None or fut_df is None:
             return signals
 
-        min_len = self.vol_window + 10
+        min_len = self.config.vol_window + 10
         if len(spot_df) < min_len or len(fut_df) < min_len:
             return signals
 
@@ -101,16 +97,23 @@ class OptimalHedgeStrategy(Strategy):
         fut_returns = fut_df["Close"].pct_change().dropna()
 
         # Align the two series on a common index
-        aligned = pd.concat([spot_returns, fut_returns], axis=1, keys=["spot", "fut"]).dropna()
-        if len(aligned) < self.vol_window:
+        aligned = pd.concat(
+            [spot_returns, fut_returns], axis=1, keys=["spot", "fut"]
+        ).dropna()
+        if len(aligned) < self.config.vol_window:
             return signals
 
         # Rolling volatilities
-        sigma_s = aligned["spot"].rolling(self.vol_window).std().iloc[-1]
-        sigma_f = aligned["fut"].rolling(self.vol_window).std().iloc[-1]
+        sigma_s = aligned["spot"].rolling(self.config.vol_window).std().iloc[-1]
+        sigma_f = aligned["fut"].rolling(self.config.vol_window).std().iloc[-1]
 
         # Rolling correlation
-        rho = aligned["spot"].rolling(self.corr_window).corr(aligned["fut"]).iloc[-1]
+        rho = (
+            aligned["spot"]
+            .rolling(self.config.corr_window)
+            .corr(aligned["fut"])
+            .iloc[-1]
+        )
 
         if sigma_f == 0 or np.isnan(rho) or np.isnan(sigma_s):
             return signals
@@ -120,38 +123,39 @@ class OptimalHedgeStrategy(Strategy):
 
         # Number of contracts
         spot_price = spot_df["Close"].iloc[-1]
-        fut_price = fut_df["Close"].iloc[-1]
-        position_units = self.portfolio_value / spot_price
-        n_contracts = h_star * (position_units / self.contract_size)
+        position_units = self.config.portfolio_value / spot_price
+        n_contracts = h_star * (position_units / self.config.contract_size)
 
         # Determine hedge direction: if we are long the spot, we short futures
         # The hedge signal is SHORT futures (opposing the spot exposure)
         hedge_weight = -h_star  # negative = short futures to hedge long spot
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=fut_sym,
-            signal_type=SignalType.SHORT,
-            strength=min(abs(h_star), 1.0),
-            target_weight=hedge_weight,
-            target_quantity=n_contracts,
-            metadata={
-                "hedge_ratio": float(h_star),
-                "correlation": float(rho),
-                "spot_volatility": float(sigma_s),
-                "futures_volatility": float(sigma_f),
-                "n_contracts": float(n_contracts),
-                "strategy_section": "10.1",
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=fut_sym,
+                signal_type=SignalType.SHORT,
+                strength=min(abs(h_star), 1.0),
+                target_weight=hedge_weight,
+                target_quantity=n_contracts,
+                metadata={
+                    "hedge_ratio": float(h_star),
+                    "correlation": float(rho),
+                    "spot_volatility": float(sigma_s),
+                    "futures_volatility": float(sigma_f),
+                    "n_contracts": float(n_contracts),
+                    "strategy_section": "10.1",
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=max(self.vol_window, self.corr_window) + 30,
+            lookback_days=max(self.config.vol_window, self.config.corr_window) + 30,
         )
 
 
@@ -159,7 +163,16 @@ class OptimalHedgeStrategy(Strategy):
 # Section 10.1.1 -- Cross-Hedging
 # ---------------------------------------------------------------------------
 
-class CrossHedgeStrategy(Strategy):
+
+class CrossHedgeStrategyConfig(Config):
+    symbols: list[str]
+    vol_window: int = 60
+    min_r_squared: float = 0.3
+    contract_size: float = 1.0
+    portfolio_value: float = 1_000_000.0
+
+
+class CrossHedgeStrategy(Strategy[CrossHedgeStrategyConfig]):
     """Cross-hedging strategy (Section 10.1.1).
 
     When a direct futures hedge is unavailable, hedge with a correlated but
@@ -190,29 +203,20 @@ class CrossHedgeStrategy(Strategy):
     name: str = "Cross-Hedge (10.1.1)"
     asset_classes: list[AssetClass] = [AssetClass.FUTURE]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "vol_window": 60,
-            "min_r_squared": 0.3,
-            "contract_size": 1.0,
-            "portfolio_value": 1_000_000.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        if len(self.symbols) < 2:
+        if len(self.config.symbols) < 2:
             return signals
 
-        spot_sym = self.symbols[0]
-        candidate_futures = self.symbols[1:]
+        spot_sym = self.config.symbols[0]
+        candidate_futures = self.config.symbols[1:]
 
         spot_df = data.get(spot_sym)
-        if spot_df is None or len(spot_df) < self.vol_window + 10:
+        if spot_df is None or len(spot_df) < self.config.vol_window + 10:
             return signals
 
         spot_changes = spot_df["Close"].diff().dropna()
@@ -224,7 +228,7 @@ class CrossHedgeStrategy(Strategy):
 
         for fut_sym in candidate_futures:
             fut_df = data.get(fut_sym)
-            if fut_df is None or len(fut_df) < self.vol_window + 10:
+            if fut_df is None or len(fut_df) < self.config.vol_window + 10:
                 continue
 
             fut_changes = fut_df["Close"].diff().dropna()
@@ -234,10 +238,10 @@ class CrossHedgeStrategy(Strategy):
                 [spot_changes, fut_changes], axis=1, keys=["spot", "fut"]
             ).dropna()
 
-            if len(aligned) < self.vol_window:
+            if len(aligned) < self.config.vol_window:
                 continue
 
-            window_data = aligned.iloc[-self.vol_window:]
+            window_data = aligned.iloc[-self.config.vol_window :]
             result = ols_regression(
                 window_data["spot"],
                 window_data[["fut"]],
@@ -250,42 +254,44 @@ class CrossHedgeStrategy(Strategy):
                 best_alpha = result["alpha"]
                 best_fut_sym = fut_sym
 
-        if best_r2 < self.min_r_squared or not best_fut_sym:
+        if best_r2 < self.config.min_r_squared or not best_fut_sym:
             return signals
 
         # Cross-hedge ratio is the regression beta
         h_star = best_beta
         spot_price = spot_df["Close"].iloc[-1]
-        position_units = self.portfolio_value / spot_price
-        n_contracts = h_star * (position_units / self.contract_size)
+        position_units = self.config.portfolio_value / spot_price
+        n_contracts = h_star * (position_units / self.config.contract_size)
 
         signal_type = SignalType.SHORT if h_star > 0 else SignalType.LONG
         hedge_weight = -h_star
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=best_fut_sym,
-            signal_type=signal_type,
-            strength=min(best_r2, 1.0),  # R-squared as confidence measure
-            target_weight=hedge_weight,
-            target_quantity=abs(n_contracts),
-            metadata={
-                "cross_hedge_ratio": float(h_star),
-                "r_squared": float(best_r2),
-                "regression_alpha": float(best_alpha),
-                "n_contracts": float(n_contracts),
-                "hedged_asset": spot_sym,
-                "strategy_section": "10.1.1",
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=best_fut_sym,
+                signal_type=signal_type,
+                strength=min(best_r2, 1.0),  # R-squared as confidence measure
+                target_weight=hedge_weight,
+                target_quantity=abs(n_contracts),
+                metadata={
+                    "cross_hedge_ratio": float(h_star),
+                    "r_squared": float(best_r2),
+                    "regression_alpha": float(best_alpha),
+                    "n_contracts": float(n_contracts),
+                    "hedged_asset": spot_sym,
+                    "strategy_section": "10.1.1",
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.vol_window + 30,
+            lookback_days=self.config.vol_window + 30,
         )
 
 
@@ -293,7 +299,18 @@ class CrossHedgeStrategy(Strategy):
 # Section 10.1.2 -- Interest Rate Risk Hedging
 # ---------------------------------------------------------------------------
 
-class InterestRateHedgeStrategy(Strategy):
+
+class InterestRateHedgeStrategyConfig(Config):
+    symbols: list[str]
+    portfolio_duration: float = 5.0
+    target_duration: float = 0.0
+    portfolio_value: float = 1_000_000.0
+    ctd_duration: float = 6.5
+    contract_size: float = 100_000.0
+    duration_tolerance: float = 0.25
+
+
+class InterestRateHedgeStrategy(Strategy[InterestRateHedgeStrategyConfig]):
     """Duration-based interest rate hedge (Section 10.1.2).
 
     Uses Treasury futures to hedge interest rate risk. The number of
@@ -332,34 +349,25 @@ class InterestRateHedgeStrategy(Strategy):
     name: str = "Interest Rate Hedge (10.1.2)"
     asset_classes: list[AssetClass] = [AssetClass.FUTURE, AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "portfolio_duration": 5.0,
-            "target_duration": 0.0,
-            "portfolio_value": 1_000_000.0,
-            "ctd_duration": 6.5,
-            "contract_size": 100_000.0,
-            "duration_tolerance": 0.25,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         # Allow dynamic portfolio duration from kwargs
-        portfolio_duration = kwargs.get("portfolio_duration", self.portfolio_duration)
-        target_duration = kwargs.get("target_duration", self.target_duration)
+        portfolio_duration = kwargs.get(
+            "portfolio_duration", self.config.portfolio_duration
+        )
+        target_duration = kwargs.get("target_duration", self.config.target_duration)
 
         duration_gap = portfolio_duration - target_duration
 
         # If within tolerance, no hedge needed
-        if abs(duration_gap) < self.duration_tolerance:
+        if abs(duration_gap) < self.config.duration_tolerance:
             return signals
 
-        for fut_sym in self.symbols:
+        for fut_sym in self.config.symbols:
             fut_df = data.get(fut_sym)
             if fut_df is None or len(fut_df) < 2:
                 continue
@@ -369,8 +377,12 @@ class InterestRateHedgeStrategy(Strategy):
             # Duration-based hedge ratio
             # N* = -(duration_gap * portfolio_value) / (D_F * F * contract_size / 100)
             # Futures prices are quoted per 100 of par
-            dv01_portfolio = (duration_gap / 100.0) * self.portfolio_value
-            dv01_future = (self.ctd_duration / 100.0) * (fut_price / 100.0) * self.contract_size
+            dv01_portfolio = (duration_gap / 100.0) * self.config.portfolio_value
+            dv01_future = (
+                (self.config.ctd_duration / 100.0)
+                * (fut_price / 100.0)
+                * self.config.contract_size
+            )
 
             if dv01_future == 0:
                 continue
@@ -392,30 +404,42 @@ class InterestRateHedgeStrategy(Strategy):
             if n_contracts < 0:
                 # Short futures to reduce duration
                 signal_type = SignalType.SHORT
-                target_weight = n_contracts * self.contract_size * fut_price / self.portfolio_value
+                target_weight = (
+                    n_contracts
+                    * self.config.contract_size
+                    * fut_price
+                    / self.config.portfolio_value
+                )
             else:
                 # Long futures to increase duration
                 signal_type = SignalType.LONG
-                target_weight = n_contracts * self.contract_size * fut_price / self.portfolio_value
+                target_weight = (
+                    n_contracts
+                    * self.config.contract_size
+                    * fut_price
+                    / self.config.portfolio_value
+                )
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=fut_sym,
-                signal_type=signal_type,
-                strength=strength,
-                target_weight=target_weight,
-                target_quantity=abs(n_contracts),
-                metadata={
-                    "duration_gap": float(duration_gap),
-                    "portfolio_duration": float(portfolio_duration),
-                    "target_duration": float(target_duration),
-                    "n_contracts": float(n_contracts),
-                    "ctd_duration": float(self.ctd_duration),
-                    "futures_price": float(fut_price),
-                    "recent_price_change_20d": float(price_change_20d),
-                    "strategy_section": "10.1.2",
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=fut_sym,
+                    signal_type=signal_type,
+                    strength=strength,
+                    target_weight=target_weight,
+                    target_quantity=abs(n_contracts),
+                    metadata={
+                        "duration_gap": float(duration_gap),
+                        "portfolio_duration": float(portfolio_duration),
+                        "target_duration": float(target_duration),
+                        "n_contracts": float(n_contracts),
+                        "ctd_duration": float(self.config.ctd_duration),
+                        "futures_price": float(fut_price),
+                        "recent_price_change_20d": float(price_change_20d),
+                        "strategy_section": "10.1.2",
+                    },
+                )
+            )
 
             # Only hedge with the first available futures contract
             break
@@ -424,7 +448,7 @@ class InterestRateHedgeStrategy(Strategy):
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=60,
         )

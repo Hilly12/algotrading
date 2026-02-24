@@ -17,22 +17,18 @@ Bear Put Spread (2.9):
     Debit spread. Bearish outlook.
 """
 
-from __future__ import annotations
-
 from typing import Any
 
 import pandas as pd
 
-from algotrading.core.signal import Signal, SignalLeg, SignalType
+from algotrading.core.base_config import Config
+from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, OptionChain, Timeframe
 
 from .helpers import (
     build_signal,
     find_nearest_to_target,
-    get_atm_strike,
-    get_otm_call,
-    get_otm_put,
     get_underlying_price,
     is_bearish_trend,
     is_bullish_trend,
@@ -42,7 +38,13 @@ from .helpers import (
 )
 
 
-class BullCallSpread(Strategy):
+class BullCallSpreadConfig(Config):
+    underlying: str
+    lower_offset: float = 0.0
+    upper_offset: float = 0.05
+
+
+class BullCallSpread(Strategy[BullCallSpreadConfig]):
     """Bull Call Spread (Section 2.6).
 
     Legs:
@@ -56,37 +58,22 @@ class BullCallSpread(Strategy):
     name = "Bull Call Spread"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        lower_offset: float = 0.0,
-        upper_offset: float = 0.05,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            lower_offset=lower_offset,
-            upper_offset=upper_offset,
-            **params,
-        )
-        self.underlying = underlying
-        self.lower_offset = lower_offset
-        self.upper_offset = upper_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bullish_trend(data, self.underlying):
+        if not is_bullish_trend(data, self.config.underlying):
             return []
 
-        lower_target = spot * (1 + self.lower_offset)
-        upper_target = spot * (1 + self.upper_offset)
+        lower_target = spot * (1 + self.config.lower_offset)
+        upper_target = spot * (1 + self.config.upper_offset)
 
         long_call = find_nearest_to_target(option_chain, lower_target, "call")
         short_call = find_nearest_to_target(option_chain, upper_target, "call")
@@ -97,37 +84,53 @@ class BullCallSpread(Strategy):
             return []
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, long_call), SignalType.LONG, price_target=mid_price(long_call)),
-            make_leg(make_option_symbol(self.underlying, short_call), SignalType.SHORT, price_target=mid_price(short_call)),
+            make_leg(
+                make_option_symbol(self.config.underlying, long_call),
+                SignalType.LONG,
+                price_target=mid_price(long_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, short_call),
+                SignalType.SHORT,
+                price_target=mid_price(short_call),
+            ),
         ]
 
         net_debit = mid_price(long_call) - mid_price(short_call)
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=0.7,
-            metadata={
-                "strategy": "bull_call_spread",
-                "K1": long_call.strike,
-                "K2": short_call.strike,
-                "net_debit": net_debit,
-                "max_profit": short_call.strike - long_call.strike - net_debit,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "bull_call_spread",
+                    "K1": long_call.strike,
+                    "K2": short_call.strike,
+                    "net_debit": net_debit,
+                    "max_profit": short_call.strike - long_call.strike - net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BullPutSpread(Strategy):
+class BullPutSpreadConfig(Config):
+    underlying: str
+    lower_offset: float = 0.05
+    upper_offset: float = 0.0
+
+
+class BullPutSpread(Strategy[BullPutSpreadConfig]):
     """Bull Put Spread (Section 2.7).
 
     Legs:
@@ -141,37 +144,22 @@ class BullPutSpread(Strategy):
     name = "Bull Put Spread"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        lower_offset: float = 0.05,
-        upper_offset: float = 0.0,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            lower_offset=lower_offset,
-            upper_offset=upper_offset,
-            **params,
-        )
-        self.underlying = underlying
-        self.lower_offset = lower_offset
-        self.upper_offset = upper_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bullish_trend(data, self.underlying):
+        if not is_bullish_trend(data, self.config.underlying):
             return []
 
-        lower_target = spot * (1 - self.lower_offset)
-        upper_target = spot * (1 - self.upper_offset)
+        lower_target = spot * (1 - self.config.lower_offset)
+        upper_target = spot * (1 - self.config.upper_offset)
 
         long_put = find_nearest_to_target(option_chain, lower_target, "put")
         short_put = find_nearest_to_target(option_chain, upper_target, "put")
@@ -184,35 +172,51 @@ class BullPutSpread(Strategy):
         net_credit = mid_price(short_put) - mid_price(long_put)
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, short_put), SignalType.SHORT, price_target=mid_price(short_put)),
-            make_leg(make_option_symbol(self.underlying, long_put), SignalType.LONG, price_target=mid_price(long_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, short_put),
+                SignalType.SHORT,
+                price_target=mid_price(short_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, long_put),
+                SignalType.LONG,
+                price_target=mid_price(long_put),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.LONG,
-            legs=legs,
-            strength=0.7,
-            metadata={
-                "strategy": "bull_put_spread",
-                "K1": long_put.strike,
-                "K2": short_put.strike,
-                "net_credit": net_credit,
-                "max_loss": short_put.strike - long_put.strike - net_credit,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.LONG,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "bull_put_spread",
+                    "K1": long_put.strike,
+                    "K2": short_put.strike,
+                    "net_credit": net_credit,
+                    "max_loss": short_put.strike - long_put.strike - net_credit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BearCallSpread(Strategy):
+class BearCallSpreadConfig(Config):
+    underlying: str
+    lower_offset: float = 0.0
+    upper_offset: float = 0.05
+
+
+class BearCallSpread(Strategy[BearCallSpreadConfig]):
     """Bear Call Spread (Section 2.8).
 
     Legs:
@@ -226,37 +230,22 @@ class BearCallSpread(Strategy):
     name = "Bear Call Spread"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        lower_offset: float = 0.0,
-        upper_offset: float = 0.05,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            lower_offset=lower_offset,
-            upper_offset=upper_offset,
-            **params,
-        )
-        self.underlying = underlying
-        self.lower_offset = lower_offset
-        self.upper_offset = upper_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bearish_trend(data, self.underlying):
+        if not is_bearish_trend(data, self.config.underlying):
             return []
 
-        lower_target = spot * (1 + self.lower_offset)
-        upper_target = spot * (1 + self.upper_offset)
+        lower_target = spot * (1 + self.config.lower_offset)
+        upper_target = spot * (1 + self.config.upper_offset)
 
         short_call = find_nearest_to_target(option_chain, lower_target, "call")
         long_call = find_nearest_to_target(option_chain, upper_target, "call")
@@ -269,35 +258,51 @@ class BearCallSpread(Strategy):
         net_credit = mid_price(short_call) - mid_price(long_call)
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, short_call), SignalType.SHORT, price_target=mid_price(short_call)),
-            make_leg(make_option_symbol(self.underlying, long_call), SignalType.LONG, price_target=mid_price(long_call)),
+            make_leg(
+                make_option_symbol(self.config.underlying, short_call),
+                SignalType.SHORT,
+                price_target=mid_price(short_call),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, long_call),
+                SignalType.LONG,
+                price_target=mid_price(long_call),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.SHORT,
-            legs=legs,
-            strength=0.7,
-            metadata={
-                "strategy": "bear_call_spread",
-                "K1": short_call.strike,
-                "K2": long_call.strike,
-                "net_credit": net_credit,
-                "max_loss": long_call.strike - short_call.strike - net_credit,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "bear_call_spread",
+                    "K1": short_call.strike,
+                    "K2": long_call.strike,
+                    "net_credit": net_credit,
+                    "max_loss": long_call.strike - short_call.strike - net_credit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,
         )
 
 
-class BearPutSpread(Strategy):
+class BearPutSpreadConfig(Config):
+    underlying: str
+    lower_offset: float = 0.05
+    upper_offset: float = 0.0
+
+
+class BearPutSpread(Strategy[BearPutSpreadConfig]):
     """Bear Put Spread (Section 2.9).
 
     Legs:
@@ -311,37 +316,22 @@ class BearPutSpread(Strategy):
     name = "Bear Put Spread"
     asset_classes = [AssetClass.OPTION]
 
-    def __init__(
-        self,
-        underlying: str,
-        lower_offset: float = 0.05,
-        upper_offset: float = 0.0,
-        **params: Any,
-    ) -> None:
-        super().__init__(
-            underlying=underlying,
-            lower_offset=lower_offset,
-            upper_offset=upper_offset,
-            **params,
-        )
-        self.underlying = underlying
-        self.lower_offset = lower_offset
-        self.upper_offset = upper_offset
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         option_chain: OptionChain | None = kwargs.get("option_chain")
         if option_chain is None:
             return []
 
-        spot = get_underlying_price(data, self.underlying)
+        spot = get_underlying_price(data, self.config.underlying)
         if spot is None:
             return []
 
-        if not is_bearish_trend(data, self.underlying):
+        if not is_bearish_trend(data, self.config.underlying):
             return []
 
-        lower_target = spot * (1 - self.lower_offset)
-        upper_target = spot * (1 - self.upper_offset)
+        lower_target = spot * (1 - self.config.lower_offset)
+        upper_target = spot * (1 - self.config.upper_offset)
 
         short_put = find_nearest_to_target(option_chain, lower_target, "put")
         long_put = find_nearest_to_target(option_chain, upper_target, "put")
@@ -354,28 +344,38 @@ class BearPutSpread(Strategy):
         net_debit = mid_price(long_put) - mid_price(short_put)
 
         legs = [
-            make_leg(make_option_symbol(self.underlying, long_put), SignalType.LONG, price_target=mid_price(long_put)),
-            make_leg(make_option_symbol(self.underlying, short_put), SignalType.SHORT, price_target=mid_price(short_put)),
+            make_leg(
+                make_option_symbol(self.config.underlying, long_put),
+                SignalType.LONG,
+                price_target=mid_price(long_put),
+            ),
+            make_leg(
+                make_option_symbol(self.config.underlying, short_put),
+                SignalType.SHORT,
+                price_target=mid_price(short_put),
+            ),
         ]
 
-        return [build_signal(
-            underlying=self.underlying,
-            signal_type=SignalType.SHORT,
-            legs=legs,
-            strength=0.7,
-            metadata={
-                "strategy": "bear_put_spread",
-                "K1": short_put.strike,
-                "K2": long_put.strike,
-                "net_debit": net_debit,
-                "max_profit": long_put.strike - short_put.strike - net_debit,
-                "spot": spot,
-            },
-        )]
+        return [
+            build_signal(
+                underlying=self.config.underlying,
+                signal_type=SignalType.SHORT,
+                legs=legs,
+                strength=0.7,
+                metadata={
+                    "strategy": "bear_put_spread",
+                    "K1": short_put.strike,
+                    "K2": long_put.strike,
+                    "net_debit": net_debit,
+                    "max_profit": long_put.strike - short_put.strike - net_debit,
+                    "spot": spot,
+                },
+            )
+        ]
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.underlying],
+            symbols=[self.config.underlying],
             timeframe=Timeframe.DAILY,
             lookback_days=60,
             need_options_chain=True,

@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 
 def ols_regression(y: pd.Series, X: pd.DataFrame) -> dict:
     """Simple OLS regression. Returns dict with alpha, betas, r_squared, residuals."""
     aligned = pd.concat([y, X], axis=1).dropna()
     if len(aligned) < 3:
-        return {"alpha": 0, "betas": {}, "r_squared": 0, "residuals": pd.Series(dtype=float)}
+        return {
+            "alpha": 0,
+            "betas": {},
+            "r_squared": 0,
+            "residuals": pd.Series(dtype=float),
+        }
 
     y_vals = aligned.iloc[:, 0].values
     X_vals = aligned.iloc[:, 1:].values
@@ -19,9 +23,16 @@ def ols_regression(y: pd.Series, X: pd.DataFrame) -> dict:
     # Add intercept
     X_with_intercept = np.column_stack([np.ones(len(X_vals)), X_vals])
     try:
-        coeffs, residuals_sum, rank, sv = np.linalg.lstsq(X_with_intercept, y_vals, rcond=None)
+        coeffs, residuals_sum, rank, sv = np.linalg.lstsq(
+            X_with_intercept, y_vals, rcond=None
+        )
     except np.linalg.LinAlgError:
-        return {"alpha": 0, "betas": {}, "r_squared": 0, "residuals": pd.Series(dtype=float)}
+        return {
+            "alpha": 0,
+            "betas": {},
+            "r_squared": 0,
+            "residuals": pd.Series(dtype=float),
+        }
 
     alpha = coeffs[0]
     betas = {col: coeffs[i + 1] for i, col in enumerate(X.columns)}
@@ -70,7 +81,9 @@ def rolling_alpha(
     return mean_asset - (daily_rf + beta * (mean_market - daily_rf))
 
 
-def pca_risk_factors(returns: pd.DataFrame, n_factors: int = 5) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+def pca_risk_factors(
+    returns: pd.DataFrame, n_factors: int = 5
+) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
     """Extract principal component risk factors from returns.
 
     Returns:
@@ -94,7 +107,7 @@ def pca_risk_factors(returns: pd.DataFrame, n_factors: int = 5) -> tuple[pd.Data
     factors = pd.DataFrame(
         U[:, :n_factors] * S[:n_factors],
         index=clean.index,
-        columns=[f"PC{i+1}" for i in range(n_factors)],
+        columns=[f"PC{i + 1}" for i in range(n_factors)],
     )
     loadings = Vt[:n_factors, :].T
 

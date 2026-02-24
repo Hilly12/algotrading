@@ -9,20 +9,28 @@ Pre-announcement: position based on expected surprise direction.
 Post-announcement: trade the drift or reversal after the release.
 """
 
-from __future__ import annotations
-
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import Announcement
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class EconomicAnnouncementStrategy(Strategy):
+class EconomicAnnouncementStrategyConfig(Config):
+    symbols: list[str]
+    announcements_config: dict[str, dict[str, float]] | None = None
+    pre_position_hours: float = 2.0
+    post_hold_hours: float = 24.0
+    surprise_threshold: float = 1.0
+
+
+class EconomicAnnouncementStrategy(Strategy[EconomicAnnouncementStrategyConfig]):
     """Trading on Economic Announcements (Section 19.5).
 
     Two modes:
@@ -61,30 +69,22 @@ class EconomicAnnouncementStrategy(Strategy):
 
     name: str = "Economic Announcements (19.5)"
     asset_classes: list[AssetClass] = [
-        AssetClass.BOND, AssetClass.FOREX, AssetClass.ETF, AssetClass.FUTURE,
+        AssetClass.BOND,
+        AssetClass.FOREX,
+        AssetClass.ETF,
+        AssetClass.FUTURE,
     ]
 
     # Default sensitivities for major announcements
     DEFAULT_CONFIG: dict[str, dict[str, float]] = {
-        "NFP": {"direction": 1.0, "sensitivity": 0.8},     # risk-on if strong
-        "CPI": {"direction": -1.0, "sensitivity": 0.7},    # bonds sell off if high
-        "FOMC": {"direction": -1.0, "sensitivity": 0.9},   # hawkish = risk-off
+        "NFP": {"direction": 1.0, "sensitivity": 0.8},  # risk-on if strong
+        "CPI": {"direction": -1.0, "sensitivity": 0.7},  # bonds sell off if high
+        "FOMC": {"direction": -1.0, "sensitivity": 0.9},  # hawkish = risk-off
         "GDP": {"direction": 1.0, "sensitivity": 0.6},
         "RETAIL_SALES": {"direction": 1.0, "sensitivity": 0.5},
         "ISM_PMI": {"direction": 1.0, "sensitivity": 0.6},
         "UNEMPLOYMENT": {"direction": -1.0, "sensitivity": 0.7},
     }
-
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "announcements_config": self.DEFAULT_CONFIG,
-            "pre_position_hours": 2.0,
-            "post_hold_hours": 24.0,
-            "surprise_threshold": 1.0,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
 
     def _compute_surprise_zscore(
         self, actual: float, consensus: float, history_df: pd.DataFrame | None
@@ -104,11 +104,13 @@ class EconomicAnnouncementStrategy(Strategy):
             return float(surprise / abs(consensus) * 10)  # rough scaling
         return float(np.sign(surprise) * 2.0)
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        announcements: list[dict] | None = kwargs.get("announcements")
+        announcements: list[Announcement] | None = kwargs.get("announcements")
         announcement_history: dict[str, pd.DataFrame] | None = kwargs.get(
             "announcement_history"
         )
@@ -117,13 +119,14 @@ class EconomicAnnouncementStrategy(Strategy):
             return signals
 
         for ann in announcements:
-            ann_name = ann.get("name", "").upper()
-            release_time = ann.get("release_time")
-            consensus = ann.get("consensus")
-            actual = ann.get("actual")
-            prior = ann.get("prior")
+            ann_name = (ann.name or "").upper()
+            release_time = ann.release_time
+            consensus = ann.consensus
+            actual = ann.actual
+            prior = ann.prior
 
-            config = self.announcements_config.get(ann_name, {})
+            ann_config = self.config.announcements_config or self.DEFAULT_CONFIG
+            config = ann_config.get(ann_name, {})
             direction = config.get("direction", 1.0)
             sensitivity = config.get("sensitivity", 0.5)
 
@@ -132,7 +135,7 @@ class EconomicAnnouncementStrategy(Strategy):
 
             # Determine if we are pre or post announcement
             time_to_release = (release_time - now).total_seconds() / 3600.0
-            is_pre = 0 < time_to_release <= self.pre_position_hours
+            is_pre = 0 < time_to_release <= self.config.pre_position_hours
             is_post = actual is not None and time_to_release <= 0
 
             if is_pre:
@@ -152,23 +155,29 @@ class EconomicAnnouncementStrategy(Strategy):
 
                 strength = float(sensitivity * 0.5)  # Conservative pre-positioning
 
-                for symbol in self.symbols:
-                    signal_type = SignalType.LONG if pre_direction > 0 else SignalType.SHORT
-                    weight = 1.0 / len(self.symbols) * 0.5  # half-size pre
+                for symbol in self.config.symbols:
+                    signal_type = (
+                        SignalType.LONG if pre_direction > 0 else SignalType.SHORT
+                    )
+                    weight = 1.0 / len(self.config.symbols) * 0.5  # half-size pre
 
-                    signals.append(Signal(
-                        timestamp=now,
-                        symbol=symbol,
-                        signal_type=signal_type,
-                        strength=strength,
-                        target_weight=weight if signal_type == SignalType.LONG else -weight,
-                        metadata={
-                            "strategy": "pre_announcement",
-                            "announcement": ann_name,
-                            "time_to_release_hours": float(time_to_release),
-                            "consensus": float(consensus),
-                        },
-                    ))
+                    signals.append(
+                        Signal(
+                            timestamp=now,
+                            symbol=symbol,
+                            signal_type=signal_type,
+                            strength=strength,
+                            target_weight=weight
+                            if signal_type == SignalType.LONG
+                            else -weight,
+                            metadata={
+                                "strategy": "pre_announcement",
+                                "announcement": ann_name,
+                                "time_to_release_hours": float(time_to_release),
+                                "consensus": float(consensus),
+                            },
+                        )
+                    )
 
             elif is_post:
                 # Post-announcement: trade the surprise
@@ -176,39 +185,47 @@ class EconomicAnnouncementStrategy(Strategy):
                 if announcement_history and ann_name in announcement_history:
                     history_df = announcement_history[ann_name]
 
-                surprise_z = self._compute_surprise_zscore(actual, consensus, history_df)
+                surprise_z = self._compute_surprise_zscore(
+                    actual, consensus, history_df
+                )
 
-                if abs(surprise_z) < self.surprise_threshold:
+                if abs(surprise_z) < self.config.surprise_threshold:
                     continue
 
                 # Trade in the direction of the surprise * asset sensitivity
                 trade_direction = np.sign(surprise_z) * direction
                 strength = float(min(abs(surprise_z) * sensitivity / 3.0, 1.0))
 
-                for symbol in self.symbols:
-                    signal_type = SignalType.LONG if trade_direction > 0 else SignalType.SHORT
-                    weight = 1.0 / len(self.symbols)
+                for symbol in self.config.symbols:
+                    signal_type = (
+                        SignalType.LONG if trade_direction > 0 else SignalType.SHORT
+                    )
+                    weight = 1.0 / len(self.config.symbols)
 
-                    signals.append(Signal(
-                        timestamp=now,
-                        symbol=symbol,
-                        signal_type=signal_type,
-                        strength=strength,
-                        target_weight=weight if signal_type == SignalType.LONG else -weight,
-                        metadata={
-                            "strategy": "post_announcement",
-                            "announcement": ann_name,
-                            "actual": float(actual),
-                            "consensus": float(consensus),
-                            "surprise_z": float(surprise_z),
-                        },
-                    ))
+                    signals.append(
+                        Signal(
+                            timestamp=now,
+                            symbol=symbol,
+                            signal_type=signal_type,
+                            strength=strength,
+                            target_weight=weight
+                            if signal_type == SignalType.LONG
+                            else -weight,
+                            metadata={
+                                "strategy": "post_announcement",
+                                "announcement": ann_name,
+                                "actual": float(actual),
+                                "consensus": float(consensus),
+                                "surprise_z": float(surprise_z),
+                            },
+                        )
+                    )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.HOUR_1,
             lookback_days=30,
             extra={"announcements": True, "announcement_history": True},

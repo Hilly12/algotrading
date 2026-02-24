@@ -6,20 +6,27 @@ against parallel shifts in the yield curve.  Using 2-3 bonds allows matching
 both duration and convexity for protection against non-parallel shifts.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class BondImmunizationStrategy(Strategy):
+class BondImmunizationStrategyConfig(Config):
+    symbols: list[str]
+    target_duration: float = 5.0
+    target_convexity: float | None = None
+    rebalance_threshold: float = 0.1
+
+
+class BondImmunizationStrategy(Strategy[BondImmunizationStrategyConfig]):
     """Bond Immunization (Section 5.5).
 
     Given a future obligation (liability) with a known maturity, construct a
@@ -34,7 +41,7 @@ class BondImmunizationStrategy(Strategy):
         sum(w_i) = 1                (full investment)
 
     Bond data is passed via kwargs:
-        kwargs["bond_info"]: dict[str, dict] with keys
+        kwargs["bond_info"]: dict[str, BondInfo] with keys
             "duration", "convexity", "yield", "price", "maturity".
 
     Parameters
@@ -51,16 +58,6 @@ class BondImmunizationStrategy(Strategy):
 
     name: str = "Bond Immunization (5.5)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
-
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "target_duration": 5.0,
-            "target_convexity": None,
-            "rebalance_threshold": 0.1,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
 
     def _solve_duration_match(
         self,
@@ -112,8 +109,9 @@ class BondImmunizationStrategy(Strategy):
             bounds = [(0.0, 1.0)] * n
             w0 = np.ones(n) / n
 
-            result = minimize(objective, w0, method="SLSQP",
-                              bounds=bounds, constraints=constraints)
+            result = minimize(
+                objective, w0, method="SLSQP", bounds=bounds, constraints=constraints
+            )
             if result.success:
                 return [float(x) for x in result.x]
         except ImportError:
@@ -138,11 +136,13 @@ class BondImmunizationStrategy(Strategy):
 
         return None
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
@@ -151,21 +151,22 @@ class BondImmunizationStrategy(Strategy):
         durations: list[float] = []
         convexities: list[float] = []
 
-        for symbol in self.symbols:
-            info = bond_info.get(symbol, {})
-            dur = info.get("duration")
-            if dur is None:
+        for symbol in self.config.symbols:
+            info = bond_info.get(symbol, BondInfo())
+            if not info.duration:
                 continue
             valid_symbols.append(symbol)
-            durations.append(dur)
-            convexities.append(info.get("convexity", 0.0))
+            durations.append(info.duration)
+            convexities.append(info.convexity)
 
         if len(valid_symbols) < 2:
             return signals
 
         weights = self._solve_duration_match(
-            durations, convexities,
-            self.target_duration, self.target_convexity,
+            durations,
+            convexities,
+            self.config.target_duration,
+            self.config.target_convexity,
         )
 
         if weights is None:
@@ -179,27 +180,29 @@ class BondImmunizationStrategy(Strategy):
             if weights[i] < 0.01:
                 continue
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=0.8,
-                target_weight=weights[i],
-                metadata={
-                    "strategy": "immunization",
-                    "bond_duration": float(durations[i]),
-                    "bond_convexity": float(convexities[i]),
-                    "portfolio_duration": float(achieved_duration),
-                    "portfolio_convexity": float(achieved_convexity),
-                    "target_duration": float(self.target_duration),
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=0.8,
+                    target_weight=weights[i],
+                    metadata={
+                        "strategy": "immunization",
+                        "bond_duration": float(durations[i]),
+                        "bond_convexity": float(convexities[i]),
+                        "portfolio_duration": float(achieved_duration),
+                        "portfolio_convexity": float(achieved_convexity),
+                        "target_duration": float(self.config.target_duration),
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},

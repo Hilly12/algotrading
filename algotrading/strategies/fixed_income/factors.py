@@ -8,20 +8,28 @@ Implements cross-sectional factor strategies applied to corporate bonds:
   long the top portfolio, short the bottom.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class LowRiskFactorStrategy(Strategy):
+class LowRiskFactorStrategyConfig(Config):
+    symbols: list[str]
+    risk_weights: dict[str, float] = {"rating": 0.4, "duration": 0.3, "volatility": 0.3}
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    vol_window: int = 60
+
+
+class LowRiskFactorStrategy(Strategy[LowRiskFactorStrategyConfig]):
     """Low-Risk Factor (Section 5.9).
 
     Rank bonds by a composite risk score (inverse of rating + short maturity +
@@ -50,40 +58,44 @@ class LowRiskFactorStrategy(Strategy):
 
     # Numeric rating map (lower = safer)
     RATING_MAP: dict[str, float] = {
-        "AAA": 1.0, "AA+": 1.5, "AA": 2.0, "AA-": 2.5,
-        "A+": 3.0, "A": 3.5, "A-": 4.0,
-        "BBB+": 4.5, "BBB": 5.0, "BBB-": 5.5,
-        "BB+": 6.0, "BB": 6.5, "BB-": 7.0,
-        "B+": 7.5, "B": 8.0, "B-": 8.5,
-        "CCC": 9.0, "CC": 9.5, "C": 10.0, "D": 10.0,
+        "AAA": 1.0,
+        "AA+": 1.5,
+        "AA": 2.0,
+        "AA-": 2.5,
+        "A+": 3.0,
+        "A": 3.5,
+        "A-": 4.0,
+        "BBB+": 4.5,
+        "BBB": 5.0,
+        "BBB-": 5.5,
+        "BB+": 6.0,
+        "BB": 6.5,
+        "BB-": 7.0,
+        "B+": 7.5,
+        "B": 8.0,
+        "B-": 8.5,
+        "CCC": 9.0,
+        "CC": 9.5,
+        "C": 10.0,
+        "D": 10.0,
     }
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "risk_weights": {"rating": 0.4, "duration": 0.3, "volatility": 0.3},
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "vol_window": 60,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
         risk_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
-            info = bond_info.get(symbol, {})
-            rating = info.get("rating", "BBB")
-            duration = info.get("duration")
-            if duration is None:
+        for symbol in self.config.symbols:
+            info = bond_info.get(symbol, BondInfo())
+            rating = info.rating
+            if not info.duration:
                 continue
 
             # Rating component (higher = riskier)
@@ -92,15 +104,15 @@ class LowRiskFactorStrategy(Strategy):
             # Volatility component
             vol_score = 0.5  # default
             df = data.get(symbol)
-            if df is not None and len(df) >= self.vol_window:
-                rets = df["Close"].pct_change().iloc[-self.vol_window:]
+            if df is not None and len(df) >= self.config.vol_window:
+                rets = df["Close"].pct_change().iloc[-self.config.vol_window :]
                 vol_score = float(rets.std()) * np.sqrt(252)
 
             # Composite risk (higher = riskier)
-            w = self.risk_weights
+            w = self.config.risk_weights
             risk = (
                 w.get("rating", 0.33) * (rating_score / 10.0)
-                + w.get("duration", 0.33) * (duration / 30.0)
+                + w.get("duration", 0.33) * (info.duration / 30.0)
                 + w.get("volatility", 0.33) * min(vol_score / 0.20, 1.0)
             )
             risk_scores[symbol] = risk
@@ -112,53 +124,68 @@ class LowRiskFactorStrategy(Strategy):
         # For low-risk factor: low risk = high rank (we want to long low-risk)
         inv_ranks = (1.0 - scores).rank(pct=True)
 
-        n_long = int((inv_ranks >= self.long_pct).sum())
-        n_short = int((inv_ranks <= self.short_pct).sum())
+        n_long = int((inv_ranks >= self.config.long_pct).sum())
+        n_short = int((inv_ranks <= self.config.short_pct).sum())
 
         for symbol, pct_rank in inv_ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "low_risk_factor",
-                        "risk_score": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "low_risk_factor",
+                            "risk_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "low_risk_factor",
-                        "risk_score": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "low_risk_factor",
+                            "risk_score": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.vol_window + 10,
+            lookback_days=self.config.vol_window + 10,
             extra={"bond_info": True},
         )
 
 
-class ValueFactorStrategy(Strategy):
+class ValueFactorStrategyConfig(Config):
+    symbols: list[str]
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+
+
+class ValueFactorStrategy(Strategy[ValueFactorStrategyConfig]):
     """Value Factor for Bonds (Section 5.10).
 
     Compare the observed credit spread of each bond to a "theoretical" spread
@@ -185,40 +212,35 @@ class ValueFactorStrategy(Strategy):
 
     RATING_MAP: dict[str, float] = LowRiskFactorStrategy.RATING_MAP
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
         # Build cross-sectional data
         rows: list[dict] = []
-        for symbol in self.symbols:
-            info = bond_info.get(symbol, {})
-            spread = info.get("spread") or info.get("credit_spread")
-            duration = info.get("duration")
-            rating = info.get("rating", "BBB")
+        for symbol in self.config.symbols:
+            info = bond_info.get(symbol, BondInfo())
+            spread = info.spread or info.credit_spread
+            duration = info.duration
+            rating = info.rating
 
-            if spread is None or duration is None:
+            if spread is None or not duration:
                 continue
 
-            rows.append({
-                "symbol": symbol,
-                "spread": spread,
-                "duration": duration,
-                "rating_num": self.RATING_MAP.get(str(rating).upper(), 5.0),
-            })
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "spread": spread,
+                    "duration": duration,
+                    "rating_num": self.RATING_MAP.get(str(rating).upper(), 5.0),
+                }
+            )
 
         if len(rows) < 5:
             return signals
@@ -240,58 +262,74 @@ class ValueFactorStrategy(Strategy):
         df_cross["residual"] = residuals
         ranks = df_cross["residual"].rank(pct=True)
 
-        n_long = int((ranks >= self.long_pct).sum())
-        n_short = int((ranks <= self.short_pct).sum())
+        n_long = int((ranks >= self.config.long_pct).sum())
+        n_short = int((ranks <= self.config.short_pct).sum())
 
         for symbol in df_cross.index:
+            symbol = str(symbol)
             pct_rank = ranks[symbol]
-            if pct_rank >= self.long_pct:
+            if pct_rank >= self.config.long_pct:
                 # Cheap bond (wide spread vs. model)
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "value_factor",
-                        "spread": float(df_cross.loc[symbol, "spread"]),
-                        "residual": float(df_cross.loc[symbol, "residual"]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "value_factor",
+                            "spread": float(df_cross.loc[symbol, "spread"]),
+                            "residual": float(df_cross.loc[symbol, "residual"]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
                 # Rich bond (tight spread vs. model)
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "value_factor",
-                        "spread": float(df_cross.loc[symbol, "spread"]),
-                        "residual": float(df_cross.loc[symbol, "residual"]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "value_factor",
+                            "spread": float(df_cross.loc[symbol, "spread"]),
+                            "residual": float(df_cross.loc[symbol, "residual"]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},
         )
 
 
-class CarryFactorStrategy(Strategy):
+class CarryFactorStrategyConfig(Config):
+    symbols: list[str]
+    rolldown_horizon: float = 1.0
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+
+
+class CarryFactorStrategy(Strategy[CarryFactorStrategyConfig]):
     """Carry Factor for Bonds (Section 5.11).
 
     Rank bonds by carry = yield + roll-down return.
@@ -314,21 +352,13 @@ class CarryFactorStrategy(Strategy):
     name: str = "Carry Factor (5.11)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "rolldown_horizon": 1.0,
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         yield_curve: dict[float, float] | None = kwargs.get("yield_curve")
 
         if not bond_info:
@@ -336,20 +366,20 @@ class CarryFactorStrategy(Strategy):
 
         carry_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
-            info = bond_info.get(symbol, {})
-            ytm = info.get("yield")
-            duration = info.get("duration")
-            maturity = info.get("maturity")
+        for symbol in self.config.symbols:
+            info = bond_info.get(symbol, BondInfo())
+            ytm = info.yield_
+            duration = info.duration
+            maturity = info.maturity
 
-            if ytm is None or duration is None:
+            if not ytm or not duration:
                 continue
 
             # Compute roll-down return
             rolldown_return = 0.0
-            if yield_curve is not None and maturity is not None:
+            if yield_curve is not None and maturity:
                 # Find yield at (maturity - rolldown_horizon) on the curve
-                target_maturity = maturity - self.rolldown_horizon
+                target_maturity = maturity - self.config.rolldown_horizon
                 if target_maturity > 0:
                     # Interpolate yield curve
                     maturities = sorted(yield_curve.keys())
@@ -369,46 +399,55 @@ class CarryFactorStrategy(Strategy):
         scores = pd.Series(carry_scores)
         ranks = scores.rank(pct=True)
 
-        n_long = int((ranks >= self.long_pct).sum())
-        n_short = int((ranks <= self.short_pct).sum())
+        n_long = int((ranks >= self.config.long_pct).sum())
+        n_short = int((ranks <= self.config.short_pct).sum())
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "carry_factor",
-                        "carry": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "carry_factor",
+                            "carry": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "strategy": "carry_factor",
-                        "carry": float(scores[symbol]),
-                        "percentile_rank": float(pct_rank),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "strategy": "carry_factor",
+                            "carry": float(scores[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True, "yield_curve": True},

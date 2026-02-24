@@ -21,7 +21,9 @@ def cumulative_returns(returns_series: pd.Series) -> pd.Series:
     return (1 + returns_series).cumprod() - 1
 
 
-def annualize_returns(total_return: float, n_days: int, trading_days: int = 252) -> float:
+def annualize_returns(
+    total_return: float, n_days: int, trading_days: int = 252
+) -> float:
     """Annualize a total return given the number of days."""
     if n_days <= 0:
         return 0.0

@@ -22,21 +22,32 @@ futures are underpriced (buy futures, sell spot). In practice, this strategy
 generates directional signals on the futures side.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.statistics import rank_percentile
 
 
-class CostOfCarryStrategy(Strategy):
+class CostOfCarryStrategyConfig(Config):
+    symbols: list[str]
+    pairs: Any = None
+    risk_free_rate: float = 0.05
+    storage_cost: float = 0.02
+    convenience_yield: float = 0.0
+    time_to_expiry: float = 0.25
+    entry_threshold: float = 0.02
+    exit_threshold: float = 0.005
+    lookback: int = 252
+    mode: str = "cost_of_carry"
+
+
+class CostOfCarryStrategy(Strategy[CostOfCarryStrategyConfig]):
     """Cost-of-carry pricing model strategy (Section 9.6).
 
     Estimates theoretical futures price using the cost-of-carry model and
@@ -85,29 +96,13 @@ class CostOfCarryStrategy(Strategy):
     name: str = "Cost-of-Carry Pricing Model (9.6)"
     asset_classes: list[AssetClass] = [AssetClass.COMMODITY]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "pairs": None,
-            "risk_free_rate": 0.05,
-            "storage_cost": 0.02,
-            "convenience_yield": 0.0,
-            "time_to_expiry": 0.25,
-            "entry_threshold": 0.02,
-            "exit_threshold": 0.005,
-            "lookback": 252,
-            "mode": "cost_of_carry",
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _get_pairs(self) -> list[tuple[str, str]]:
         """Return list of (spot/near, futures/far) pairs."""
-        if self.pairs is not None:
-            return self.pairs
+        if self.config.pairs is not None:
+            return self.config.pairs
         pairs = []
-        for i in range(0, len(self.symbols) - 1, 2):
-            pairs.append((self.symbols[i], self.symbols[i + 1]))
+        for i in range(0, len(self.config.symbols) - 1, 2):
+            pairs.append((self.config.symbols[i], self.config.symbols[i + 1]))
         return pairs
 
     def _cost_of_carry_model(
@@ -140,7 +135,9 @@ class CostOfCarryStrategy(Strategy):
             return 0.0
         return r + c - (1.0 / T) * np.log(futures_price / spot_price)
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -149,9 +146,9 @@ class CostOfCarryStrategy(Strategy):
             return signals
 
         # Allow dynamic parameters from kwargs
-        r = kwargs.get("risk_free_rate", self.risk_free_rate)
-        c = kwargs.get("storage_cost", self.storage_cost)
-        T = kwargs.get("time_to_expiry", self.time_to_expiry)
+        r = kwargs.get("risk_free_rate", self.config.risk_free_rate)
+        c = kwargs.get("storage_cost", self.config.storage_cost)
+        T = kwargs.get("time_to_expiry", self.config.time_to_expiry)
 
         mispricing_scores: dict[str, float] = {}
         signal_details: dict[str, dict] = {}
@@ -176,28 +173,35 @@ class CostOfCarryStrategy(Strategy):
             if len(aligned) < 10:
                 continue
 
-            if self.mode == "cost_of_carry":
+            if self.config.mode == "cost_of_carry":
                 # Direct cost-of-carry pricing
                 S = aligned["spot"].iloc[-1]
                 F_market = aligned["fut"].iloc[-1]
 
                 # Use configured or estimated convenience yield
-                y = self.convenience_yield
+                y = self.config.convenience_yield
 
                 # If we have enough history, estimate convenience yield from
                 # the historical average basis
-                if len(aligned) >= self.lookback:
+                if len(aligned) >= self.config.lookback:
                     historical_y = pd.Series(
                         [
                             self._implied_convenience_yield(
                                 aligned["spot"].iloc[i],
                                 aligned["fut"].iloc[i],
-                                r, c, T,
+                                r,
+                                c,
+                                T,
                             )
-                            for i in range(max(0, len(aligned) - self.lookback), len(aligned))
+                            for i in range(
+                                max(0, len(aligned) - self.config.lookback),
+                                len(aligned),
+                            )
                         ]
                     )
-                    historical_y = historical_y.replace([np.inf, -np.inf], np.nan).dropna()
+                    historical_y = historical_y.replace(
+                        [np.inf, -np.inf], np.nan
+                    ).dropna()
                     if len(historical_y) > 20:
                         y = float(historical_y.median())
 
@@ -224,9 +228,9 @@ class CostOfCarryStrategy(Strategy):
                     "strategy_section": "9.6",
                 }
 
-            elif self.mode == "implied_yield":
+            elif self.config.mode == "implied_yield":
                 # Implied convenience yield approach
-                if len(aligned) < self.lookback:
+                if len(aligned) < self.config.lookback:
                     continue
 
                 # Compute time series of implied convenience yield
@@ -234,12 +238,14 @@ class CostOfCarryStrategy(Strategy):
                 for i in range(len(aligned)):
                     S = aligned["spot"].iloc[i]
                     F = aligned["fut"].iloc[i]
-                    implied_yields.iloc[i] = self._implied_convenience_yield(S, F, r, c, T)
+                    implied_yields.iloc[i] = self._implied_convenience_yield(
+                        S, F, r, c, T
+                    )
 
                 implied_yields = implied_yields.replace([np.inf, -np.inf], np.nan)
 
                 # Z-score of current implied yield vs history
-                window = min(self.lookback, len(implied_yields))
+                window = min(self.config.lookback, len(implied_yields))
                 recent = implied_yields.iloc[-window:]
                 clean = recent.dropna()
                 if len(clean) < 20:
@@ -277,27 +283,32 @@ class CostOfCarryStrategy(Strategy):
 
         # Generate signals based on mispricing
         for fut_sym, mispricing in mispricing_scores.items():
+            fut_sym = str(fut_sym)
             details = signal_details[fut_sym]
             abs_mispricing = abs(mispricing)
 
-            if abs_mispricing < self.exit_threshold:
+            if abs_mispricing < self.config.exit_threshold:
                 # Close to fair value: exit
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=fut_sym,
-                    signal_type=SignalType.EXIT,
-                    strength=0.0,
-                    target_weight=0.0,
-                    metadata={
-                        **details,
-                        "exit_reason": "fair_value_reached",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=fut_sym,
+                        signal_type=SignalType.EXIT,
+                        strength=0.0,
+                        target_weight=0.0,
+                        metadata={
+                            **details,
+                            "exit_reason": "fair_value_reached",
+                        },
+                    )
+                )
 
-            elif abs_mispricing >= self.entry_threshold:
-                strength = float(np.clip(
-                    abs_mispricing / (self.entry_threshold * 3), 0.0, 1.0
-                ))
+            elif abs_mispricing >= self.config.entry_threshold:
+                strength = float(
+                    np.clip(
+                        abs_mispricing / (self.config.entry_threshold * 3), 0.0, 1.0
+                    )
+                )
 
                 if mispricing > 0:
                     # Futures overpriced relative to model -> SHORT futures
@@ -308,20 +319,22 @@ class CostOfCarryStrategy(Strategy):
                     signal_type = SignalType.LONG
                     target_weight = strength * 0.5
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=fut_sym,
-                    signal_type=signal_type,
-                    strength=strength,
-                    target_weight=target_weight,
-                    metadata=details,
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=fut_sym,
+                        signal_type=signal_type,
+                        strength=strength,
+                        target_weight=target_weight,
+                        metadata=details,
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 30,
+            lookback_days=self.config.lookback + 30,
         )

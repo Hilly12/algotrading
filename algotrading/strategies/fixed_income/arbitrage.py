@@ -9,20 +9,26 @@ Implements:
   of LIBOR/SOFR direction and credit conditions.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class CDSBasisArbStrategy(Strategy):
+class CDSBasisArbStrategyConfig(Config):
+    symbols: list[str]
+    entry_basis_threshold: float = 0.0020
+    exit_basis_threshold: float = 0.0005
+
+
+class CDSBasisArbStrategy(Strategy[CDSBasisArbStrategyConfig]):
     """CDS Basis Arbitrage (Section 5.14).
 
     The CDS basis is defined as:
@@ -52,107 +58,131 @@ class CDSBasisArbStrategy(Strategy):
     name: str = "CDS Basis Arbitrage (5.14)"
     asset_classes: list[AssetClass] = [AssetClass.BOND, AssetClass.SWAP]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "entry_basis_threshold": 0.0020,
-            "exit_basis_threshold": 0.0005,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         cds_spreads: dict[str, float] | None = kwargs.get("cds_spreads")
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
 
         if not cds_spreads or not bond_info:
             return signals
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             cds = cds_spreads.get(symbol)
-            info = bond_info.get(symbol, {})
-            bond_spread = info.get("spread") or info.get("z_spread")
+            info = bond_info.get(symbol, BondInfo())
+            bond_spread = info.spread or info.z_spread
 
             if cds is None or bond_spread is None:
                 continue
 
             basis = cds - bond_spread
 
-            if basis < -self.entry_basis_threshold:
+            if basis < -self.config.entry_basis_threshold:
                 # Negative basis: bond is cheap. Buy bond + buy CDS protection.
                 strength = float(min(abs(basis) / 0.0100, 1.0))
                 cds_symbol = f"{symbol}_CDS"
 
                 legs = [
-                    SignalLeg(symbol=symbol, signal_type=SignalType.LONG,
-                              ratio=1.0, metadata={"role": "long_bond"}),
-                    SignalLeg(symbol=cds_symbol, signal_type=SignalType.LONG,
-                              ratio=1.0, metadata={"role": "buy_protection"}),
+                    SignalLeg(
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        ratio=1.0,
+                        metadata={"role": "long_bond"},
+                    ),
+                    SignalLeg(
+                        symbol=cds_symbol,
+                        signal_type=SignalType.LONG,
+                        ratio=1.0,
+                        metadata={"role": "buy_protection"},
+                    ),
                 ]
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "negative_basis_trade",
-                        "cds_spread": float(cds),
-                        "bond_spread": float(bond_spread),
-                        "basis": float(basis),
-                    },
-                ))
-            elif basis > self.entry_basis_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "negative_basis_trade",
+                            "cds_spread": float(cds),
+                            "bond_spread": float(bond_spread),
+                            "basis": float(basis),
+                        },
+                    )
+                )
+            elif basis > self.config.entry_basis_threshold:
                 # Positive basis: bond is expensive. Short bond + sell CDS.
                 strength = float(min(abs(basis) / 0.0100, 1.0))
                 cds_symbol = f"{symbol}_CDS"
 
                 legs = [
-                    SignalLeg(symbol=symbol, signal_type=SignalType.SHORT,
-                              ratio=1.0, metadata={"role": "short_bond"}),
-                    SignalLeg(symbol=cds_symbol, signal_type=SignalType.SHORT,
-                              ratio=1.0, metadata={"role": "sell_protection"}),
+                    SignalLeg(
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        ratio=1.0,
+                        metadata={"role": "short_bond"},
+                    ),
+                    SignalLeg(
+                        symbol=cds_symbol,
+                        signal_type=SignalType.SHORT,
+                        ratio=1.0,
+                        metadata={"role": "sell_protection"},
+                    ),
                 ]
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "positive_basis_trade",
-                        "cds_spread": float(cds),
-                        "bond_spread": float(bond_spread),
-                        "basis": float(basis),
-                    },
-                ))
-            elif abs(basis) < self.exit_basis_threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "positive_basis_trade",
+                            "cds_spread": float(cds),
+                            "bond_spread": float(bond_spread),
+                            "basis": float(basis),
+                        },
+                    )
+                )
+            elif abs(basis) < self.config.exit_basis_threshold:
                 # Basis converged: exit
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.EXIT,
-                    strength=0.5,
-                    metadata={"reason": "basis_converged", "basis": float(basis)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.EXIT,
+                        strength=0.5,
+                        metadata={"reason": "basis_converged", "basis": float(basis)},
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"cds_spreads": True, "bond_info": True},
         )
 
 
-class SwapSpreadArbStrategy(Strategy):
+class SwapSpreadArbStrategyConfig(Config):
+    symbols: list[str]
+    swap_symbol: str
+    treasury_symbol: str
+    lookback: int = 252
+    entry_z: float = 1.5
+    exit_z: float = 0.5
+
+
+class SwapSpreadArbStrategy(Strategy[SwapSpreadArbStrategyConfig]):
     """Swap Spread Arbitrage (Section 5.15).
 
     The swap spread = IRS fixed rate - Treasury yield (at same maturity).
@@ -189,28 +219,18 @@ class SwapSpreadArbStrategy(Strategy):
     name: str = "Swap Spread Arbitrage (5.15)"
     asset_classes: list[AssetClass] = [AssetClass.BOND, AssetClass.SWAP]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "swap_symbol": "IRS_10Y",
-            "treasury_symbol": symbols[0] if symbols else "UST_10Y",
-            "lookback": 252,
-            "entry_z": 1.5,
-            "exit_z": 0.5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        swap_df = data.get(self.swap_symbol)
-        tsy_df = data.get(self.treasury_symbol)
+        swap_df = data.get(self.config.swap_symbol)
+        tsy_df = data.get(self.config.treasury_symbol)
 
         if swap_df is None or tsy_df is None:
             return signals
-        if len(swap_df) < self.lookback or len(tsy_df) < self.lookback:
+        if len(swap_df) < self.config.lookback or len(tsy_df) < self.config.lookback:
             return signals
 
         # Swap spread = swap rate - treasury yield
@@ -219,13 +239,13 @@ class SwapSpreadArbStrategy(Strategy):
         tsy_close = tsy_df["Close"]
 
         common = swap_close.index.intersection(tsy_close.index)
-        if len(common) < self.lookback:
+        if len(common) < self.config.lookback:
             return signals
 
         spread = swap_close.loc[common] - tsy_close.loc[common]
 
-        rolling_mean = spread.rolling(self.lookback).mean()
-        rolling_std = spread.rolling(self.lookback).std()
+        rolling_mean = spread.rolling(self.config.lookback).mean()
+        rolling_std = spread.rolling(self.config.lookback).std()
 
         current = spread.iloc[-1]
         mean_val = rolling_mean.iloc[-1]
@@ -236,65 +256,87 @@ class SwapSpreadArbStrategy(Strategy):
 
         z_score = (current - mean_val) / std_val
 
-        if z_score > self.entry_z:
+        if z_score > self.config.entry_z:
             # Spread is wide: expect tightening.
             # Receive fixed on swap + short Treasury (or buy Treasury in price terms).
-            strength = float(min((z_score - self.entry_z) / 2.0, 1.0))
+            strength = float(min((z_score - self.config.entry_z) / 2.0, 1.0))
             legs = [
-                SignalLeg(symbol=self.swap_symbol, signal_type=SignalType.LONG,
-                          ratio=1.0, metadata={"role": "receive_fixed_swap"}),
-                SignalLeg(symbol=self.treasury_symbol, signal_type=SignalType.SHORT,
-                          ratio=1.0, metadata={"role": "short_treasury"}),
+                SignalLeg(
+                    symbol=self.config.swap_symbol,
+                    signal_type=SignalType.LONG,
+                    ratio=1.0,
+                    metadata={"role": "receive_fixed_swap"},
+                ),
+                SignalLeg(
+                    symbol=self.config.treasury_symbol,
+                    signal_type=SignalType.SHORT,
+                    ratio=1.0,
+                    metadata={"role": "short_treasury"},
+                ),
             ]
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.swap_symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                legs=legs,
-                metadata={
-                    "strategy": "swap_spread_tightener",
-                    "swap_spread": float(current),
-                    "z_score": float(z_score),
-                },
-            ))
-        elif z_score < -self.entry_z:
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.swap_symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    legs=legs,
+                    metadata={
+                        "strategy": "swap_spread_tightener",
+                        "swap_spread": float(current),
+                        "z_score": float(z_score),
+                    },
+                )
+            )
+        elif z_score < -self.config.entry_z:
             # Spread is narrow: expect widening.
             # Pay fixed on swap + long Treasury.
-            strength = float(min((abs(z_score) - self.entry_z) / 2.0, 1.0))
+            strength = float(min((abs(z_score) - self.config.entry_z) / 2.0, 1.0))
             legs = [
-                SignalLeg(symbol=self.swap_symbol, signal_type=SignalType.SHORT,
-                          ratio=1.0, metadata={"role": "pay_fixed_swap"}),
-                SignalLeg(symbol=self.treasury_symbol, signal_type=SignalType.LONG,
-                          ratio=1.0, metadata={"role": "long_treasury"}),
+                SignalLeg(
+                    symbol=self.config.swap_symbol,
+                    signal_type=SignalType.SHORT,
+                    ratio=1.0,
+                    metadata={"role": "pay_fixed_swap"},
+                ),
+                SignalLeg(
+                    symbol=self.config.treasury_symbol,
+                    signal_type=SignalType.LONG,
+                    ratio=1.0,
+                    metadata={"role": "long_treasury"},
+                ),
             ]
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.swap_symbol,
-                signal_type=SignalType.SHORT,
-                strength=strength,
-                legs=legs,
-                metadata={
-                    "strategy": "swap_spread_widener",
-                    "swap_spread": float(current),
-                    "z_score": float(z_score),
-                },
-            ))
-        elif abs(z_score) < self.exit_z:
-            signals.append(Signal(
-                timestamp=now,
-                symbol=self.swap_symbol,
-                signal_type=SignalType.EXIT,
-                strength=0.5,
-                metadata={"reason": "spread_normalized", "z_score": float(z_score)},
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.swap_symbol,
+                    signal_type=SignalType.SHORT,
+                    strength=strength,
+                    legs=legs,
+                    metadata={
+                        "strategy": "swap_spread_widener",
+                        "swap_spread": float(current),
+                        "z_score": float(z_score),
+                    },
+                )
+            )
+        elif abs(z_score) < self.config.exit_z:
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=self.config.swap_symbol,
+                    signal_type=SignalType.EXIT,
+                    strength=0.5,
+                    metadata={"reason": "spread_normalized", "z_score": float(z_score)},
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.treasury_symbol, self.swap_symbol],
+            symbols=[self.config.treasury_symbol, self.config.swap_symbol],
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 10,
+            lookback_days=self.config.lookback + 10,
             extra={"swap_rates": True},
         )

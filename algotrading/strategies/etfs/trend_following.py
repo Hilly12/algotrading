@@ -17,26 +17,35 @@ Implements:
   rebalanced monthly.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 from algotrading.indicators.moving_averages import sma
 from algotrading.indicators.volatility import historical_volatility
-
 
 # ---------------------------------------------------------------------------
 # Section 4.6 -- Multi-Asset Trend Following
 # ---------------------------------------------------------------------------
 
-class MultiAssetTrendFollowing(Strategy):
+
+class MultiAssetTrendFollowingConfig(Config):
+    symbols: list[str]
+    formation_period: int = 126
+    ma_period: int = 200
+    vol_lookback: int = 63
+    max_weight: float = 0.25
+    min_momentum: float = 0.0
+    equal_weight_fallback: bool = True
+
+
+class MultiAssetTrendFollowing(Strategy[MultiAssetTrendFollowingConfig]):
     """Multi-asset trend following (Section 4.6).
 
     Allocates across a universe of asset-class ETFs using two filters and
@@ -77,27 +86,23 @@ class MultiAssetTrendFollowing(Strategy):
     name: str = "Multi-Asset Trend Following (4.6)"
     asset_classes: list[AssetClass] = [AssetClass.ETF]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "formation_period": 126,
-            "ma_period": 200,
-            "vol_lookback": 63,
-            "max_weight": 0.25,
-            "min_momentum": 0.0,
-            "equal_weight_fallback": True,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        needed = max(self.formation_period, self.ma_period, self.vol_lookback) + 1
+        needed = (
+            max(
+                self.config.formation_period,
+                self.config.ma_period,
+                self.config.vol_lookback,
+            )
+            + 1
+        )
         candidate_scores: dict[str, float] = {}
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
             if df is None or len(df) < needed:
                 continue
@@ -107,21 +112,21 @@ class MultiAssetTrendFollowing(Strategy):
             # ----------------------------------------------------------
             # Filter 1: Absolute momentum -- positive cumulative return
             # ----------------------------------------------------------
-            cum_ret = close.iloc[-1] / close.iloc[-self.formation_period] - 1.0
-            if cum_ret <= self.min_momentum:
+            cum_ret = close.iloc[-1] / close.iloc[-self.config.formation_period] - 1.0
+            if cum_ret <= self.config.min_momentum:
                 continue
 
             # ----------------------------------------------------------
             # Filter 2: Trend -- price above SMA(T')
             # ----------------------------------------------------------
-            ma_val = sma(close, self.ma_period)
+            ma_val = sma(close, self.config.ma_period)
             if close.iloc[-1] <= ma_val.iloc[-1]:
                 continue
 
             # ----------------------------------------------------------
             # Momentum / vol ratio for sizing
             # ----------------------------------------------------------
-            vol_series = historical_volatility(close, window=self.vol_lookback)
+            vol_series = historical_volatility(close, window=self.config.vol_lookback)
             vol = vol_series.iloc[-1]
             if np.isnan(vol) or vol <= 0:
                 continue
@@ -139,39 +144,56 @@ class MultiAssetTrendFollowing(Strategy):
         raw_weights = scores / scores.sum()
 
         # Cap individual weights
-        capped = raw_weights.clip(upper=self.max_weight)
+        capped = raw_weights.clip(upper=self.config.max_weight)
         # Renormalize so total <= 1
         total = capped.sum()
         if total > 1.0:
             capped = capped / total
 
         for symbol, weight in capped.items():
+            symbol = str(symbol)
             if weight <= 0:
                 continue
-            cum_ret = float(scores[symbol] * historical_volatility(
-                data[symbol]["Close"], window=self.vol_lookback
-            ).iloc[-1])
-            strength = min(1.0, float(scores[symbol]) / float(scores.max())) if scores.max() > 0 else 0.5
+            cum_ret = float(
+                scores[symbol]
+                * historical_volatility(
+                    data[symbol]["Close"], window=self.config.vol_lookback
+                ).iloc[-1]
+            )
+            strength = (
+                min(1.0, float(scores[symbol]) / float(scores.max()))
+                if scores.max() > 0
+                else 0.5
+            )
 
-            signals.append(Signal(
-                timestamp=now,
-                symbol=symbol,
-                signal_type=SignalType.LONG,
-                strength=strength,
-                target_weight=float(weight),
-                metadata={
-                    "momentum_vol_ratio": float(scores[symbol]),
-                    "target_weight": float(weight),
-                    "cumulative_return": cum_ret,
-                },
-            ))
+            signals.append(
+                Signal(
+                    timestamp=now,
+                    symbol=symbol,
+                    signal_type=SignalType.LONG,
+                    strength=strength,
+                    target_weight=float(weight),
+                    metadata={
+                        "momentum_vol_ratio": float(scores[symbol]),
+                        "target_weight": float(weight),
+                        "cumulative_return": cum_ret,
+                    },
+                )
+            )
 
         return signals
 
     def required_data(self) -> DataRequirements:
-        lookback = max(self.formation_period, self.ma_period, self.vol_lookback) + 10
+        lookback = (
+            max(
+                self.config.formation_period,
+                self.config.ma_period,
+                self.config.vol_lookback,
+            )
+            + 10
+        )
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=lookback,
         )

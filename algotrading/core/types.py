@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime
-from enum import Enum, auto
+from enum import Enum
 
-import pandas as pd
 from pydantic import BaseModel, Field
 
 
@@ -132,7 +131,9 @@ class OptionChain(BaseModel):
     def puts(self) -> list[OptionQuote]:
         return [q for q in self.quotes if q.option_type == "put"]
 
-    def at_strike(self, strike: float, option_type: str | None = None) -> list[OptionQuote]:
+    def at_strike(
+        self, strike: float, option_type: str | None = None
+    ) -> list[OptionQuote]:
         result = [q for q in self.quotes if q.strike == strike]
         if option_type:
             result = [q for q in result if q.option_type == option_type]

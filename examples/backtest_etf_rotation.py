@@ -7,8 +7,11 @@ filter and safe-haven rotation.
 
 from datetime import datetime
 
-from algotrading import Backtester, YahooDataProvider, RiskLimits
-from algotrading.strategies.etfs.rotation import DualMomentumRotation
+from algotrading import Backtester, RiskLimits, YahooDataProvider
+from algotrading.strategies.etfs.rotation import (
+    DualMomentumRotation,
+    DualMomentumRotationConfig,
+)
 
 
 def main():
@@ -23,18 +26,19 @@ def main():
         "XLP",  # Consumer Staples
         "XLU",  # Utilities
         "XLB",  # Materials
-        "XLRE", # Real Estate
+        "XLRE",  # Real Estate
         "XLC",  # Communication Services
     ]
 
-    strategy = DualMomentumRotation(
+    config = DualMomentumRotationConfig(
         symbols=symbols,
-        formation_period=126,     # 6-month momentum lookback
-        market_symbol="SPY",      # broad market filter
+        formation_period=126,  # 6-month momentum lookback
+        market_symbol="SPY",  # broad market filter
         safe_haven_symbol="AGG",  # rotate to bonds when market is down
-        abs_lookback=200,         # 200-day MA for absolute momentum
-        long_pct=0.7,             # buy top 30%
+        abs_lookback=200,  # 200-day MA for absolute momentum
+        long_pct=0.7,  # buy top 30%
     )
+    strategy = DualMomentumRotation(config)
 
     data_provider = YahooDataProvider()
 
@@ -66,7 +70,9 @@ def main():
     print(f"Total trades: {len(result.trades)}")
 
     try:
-        bench = data_provider.get_bars("SPY", start=datetime(2019, 1, 1), end=datetime(2024, 12, 31))
+        bench = data_provider.get_bars(
+            "SPY", start=datetime(2019, 1, 1), end=datetime(2024, 12, 31)
+        )
         result.plot(benchmark=bench["Close"] if not bench.empty else None)
     except Exception as e:
         print(f"(Plot skipped: {e})")

@@ -13,21 +13,29 @@ producing a negative roll yield. This strategy captures the structural
 tendency of commodity futures curves.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from algotrading.core.strategy import Strategy, DataRequirements
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
+from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
-from algotrading.indicators.statistics import rank_percentile
 
 
-class RollYieldStrategy(Strategy):
+class RollYieldStrategyConfig(Config):
+    symbols: list[str]
+    pairs: Any = None
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    annualize: bool = False
+    days_between: int = 60
+    lookback: int = 5
+
+
+class RollYieldStrategy(Strategy[RollYieldStrategyConfig]):
     """Roll yield strategy (Section 9.1).
 
     For each commodity, the strategy computes:
@@ -67,30 +75,19 @@ class RollYieldStrategy(Strategy):
     name: str = "Roll Yield (9.1)"
     asset_classes: list[AssetClass] = [AssetClass.COMMODITY]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults = {
-            "pairs": None,
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "annualize": False,
-            "days_between": 60,
-            "lookback": 5,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _get_pairs(self) -> list[tuple[str, str]]:
         """Return list of (near, far) pairs."""
-        if self.pairs is not None:
-            return self.pairs
+        if self.config.pairs is not None:
+            return self.config.pairs
         # Default: treat symbols as alternating near/far
         pairs = []
-        for i in range(0, len(self.symbols) - 1, 2):
-            pairs.append((self.symbols[i], self.symbols[i + 1]))
+        for i in range(0, len(self.config.symbols) - 1, 2):
+            pairs.append((self.config.symbols[i], self.config.symbols[i + 1]))
         return pairs
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -108,7 +105,10 @@ class RollYieldStrategy(Strategy):
 
             if near_df is None or far_df is None:
                 continue
-            if len(near_df) < self.lookback or len(far_df) < self.lookback:
+            if (
+                len(near_df) < self.config.lookback
+                or len(far_df) < self.config.lookback
+            ):
                 continue
 
             near_close = near_df["Close"]
@@ -119,15 +119,15 @@ class RollYieldStrategy(Strategy):
                 [near_close, far_close], axis=1, keys=["near", "far"]
             ).dropna()
 
-            if len(aligned) < self.lookback:
+            if len(aligned) < self.config.lookback:
                 continue
 
             # Roll yield: (near - far) / far
             ry = (aligned["near"] - aligned["far"]) / aligned["far"]
 
             # Smooth with rolling mean
-            if self.lookback > 1:
-                ry_smooth = ry.rolling(self.lookback).mean()
+            if self.config.lookback > 1:
+                ry_smooth = ry.rolling(self.config.lookback).mean()
             else:
                 ry_smooth = ry
 
@@ -135,8 +135,8 @@ class RollYieldStrategy(Strategy):
             if np.isnan(current_ry):
                 continue
 
-            if self.annualize:
-                current_ry = current_ry * (365.0 / self.days_between)
+            if self.config.annualize:
+                current_ry = current_ry * (365.0 / self.config.days_between)
 
             # Use the near-month symbol as the identifier for the commodity
             commodity_id = near_sym
@@ -150,58 +150,67 @@ class RollYieldStrategy(Strategy):
         scores = pd.Series(roll_yields)
         ranks = scores.rank(pct=True)
 
-        n_long = max(1, int((ranks >= self.long_pct).sum()))
-        n_short = max(1, int((ranks <= self.short_pct).sum()))
+        n_long = max(1, int((ranks >= self.config.long_pct).sum()))
+        n_short = max(1, int((ranks <= self.config.short_pct).sum()))
 
         for commodity_id, pct_rank in ranks.items():
+            commodity_id = str(commodity_id)
             near_sym, far_sym = pair_map[commodity_id]
             ry = roll_yields[commodity_id]
 
-            if pct_rank >= self.long_pct:
+            if pct_rank >= self.config.long_pct:
                 # Backwardation: positive roll yield -> go LONG
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / n_long
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=near_sym,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "roll_yield": ry,
-                        "percentile_rank": float(pct_rank),
-                        "term_structure": "backwardation" if ry > 0 else "contango",
-                        "far_contract": far_sym,
-                        "strategy_section": "9.1",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=near_sym,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "roll_yield": ry,
+                            "percentile_rank": float(pct_rank),
+                            "term_structure": "backwardation" if ry > 0 else "contango",
+                            "far_contract": far_sym,
+                            "strategy_section": "9.1",
+                        },
+                    )
+                )
 
-            elif pct_rank <= self.short_pct:
+            elif pct_rank <= self.config.short_pct:
                 # Contango: negative roll yield -> go SHORT
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / n_short
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=near_sym,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "roll_yield": ry,
-                        "percentile_rank": float(pct_rank),
-                        "term_structure": "backwardation" if ry > 0 else "contango",
-                        "far_contract": far_sym,
-                        "strategy_section": "9.1",
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=near_sym,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "roll_yield": ry,
+                            "percentile_rank": float(pct_rank),
+                            "term_structure": "backwardation" if ry > 0 else "contango",
+                            "far_contract": far_sym,
+                            "strategy_section": "9.1",
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.lookback + 30,
+            lookback_days=self.config.lookback + 30,
         )

@@ -9,20 +9,24 @@ Implements:
   of foreign currencies (funded by USD); otherwise go short.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class FXCarryStrategy(Strategy):
+class FXCarryStrategyConfig(Config):
+    symbols: list[str]
+    min_differential: float = 0.005
+
+
+class FXCarryStrategy(Strategy[FXCarryStrategyConfig]):
     """FX Carry Trade (Section 8.2).
 
     Go long currencies with high short-term interest rates and short those with
@@ -47,15 +51,9 @@ class FXCarryStrategy(Strategy):
     name: str = "FX Carry Trade (8.2)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "min_differential": 0.005,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -64,55 +62,73 @@ class FXCarryStrategy(Strategy):
             return signals
 
         # Filter to symbols we have rate data for
-        available = {s: interest_rates[s] for s in self.symbols if s in interest_rates}
+        available = {
+            s: interest_rates[s] for s in self.config.symbols if s in interest_rates
+        }
         if len(available) < 2:
             return signals
 
         rates = pd.Series(available)
         median_rate = rates.median()
 
-        n_long = int((rates > median_rate + self.min_differential).sum())
-        n_short = int((rates < median_rate - self.min_differential).sum())
+        n_long = int((rates > median_rate + self.config.min_differential).sum())
+        n_short = int((rates < median_rate - self.config.min_differential).sum())
 
         for symbol, rate in rates.items():
+            symbol = str(symbol)
             diff = rate - median_rate
-            if diff > self.min_differential:
+            if diff > self.config.min_differential:
                 strength = float(min(abs(diff) / 0.05, 1.0))
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    target_weight=weight,
-                    metadata={"interest_rate": float(rate),
-                              "rate_differential": float(diff)},
-                ))
-            elif diff < -self.min_differential:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        target_weight=weight,
+                        metadata={
+                            "interest_rate": float(rate),
+                            "rate_differential": float(diff),
+                        },
+                    )
+                )
+            elif diff < -self.config.min_differential:
                 strength = float(min(abs(diff) / 0.05, 1.0))
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    target_weight=weight,
-                    metadata={"interest_rate": float(rate),
-                              "rate_differential": float(diff)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        target_weight=weight,
+                        metadata={
+                            "interest_rate": float(rate),
+                            "rate_differential": float(diff),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"interest_rates": True},
         )
 
 
-class HighMinusLowCarryStrategy(Strategy):
+class HighMinusLowCarryStrategyConfig(Config):
+    symbols: list[str]
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    base_rate: float = 0.05
+
+
+class HighMinusLowCarryStrategy(Strategy[HighMinusLowCarryStrategyConfig]):
     """High-Minus-Low FX Carry (Section 8.2.1).
 
     Sort currencies by interest rate differential, long the top quintile,
@@ -134,17 +150,9 @@ class HighMinusLowCarryStrategy(Strategy):
     name: str = "HML FX Carry (8.2.1)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "base_rate": 0.05,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -154,9 +162,9 @@ class HighMinusLowCarryStrategy(Strategy):
 
         # Compute interest rate differential: foreign rate - domestic rate
         differentials: dict[str, float] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             if symbol in interest_rates:
-                differentials[symbol] = interest_rates[symbol] - self.base_rate
+                differentials[symbol] = interest_rates[symbol] - self.config.base_rate
 
         if len(differentials) < 3:
             return signals
@@ -164,47 +172,66 @@ class HighMinusLowCarryStrategy(Strategy):
         diffs = pd.Series(differentials)
         ranks = diffs.rank(pct=True)
 
-        n_long = int((ranks >= self.long_pct).sum())
-        n_short = int((ranks <= self.short_pct).sum())
+        n_long = int((ranks >= self.config.long_pct).sum())
+        n_short = int((ranks <= self.config.short_pct).sum())
 
         for symbol, pct_rank in ranks.items():
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            symbol = str(symbol)
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"rate_differential": float(diffs[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "rate_differential": float(diffs[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={"rate_differential": float(diffs[symbol]),
-                              "percentile_rank": float(pct_rank)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "rate_differential": float(diffs[symbol]),
+                            "percentile_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"interest_rates": True},
         )
 
 
-class DollarCarryStrategy(Strategy):
+class DollarCarryStrategyConfig(Config):
+    symbols: list[str]
+    us_rate_key: str = "USD"
+    threshold: float = 0.001
+
+
+class DollarCarryStrategy(Strategy[DollarCarryStrategyConfig]):
     """Dollar Carry Trade (Section 8.3).
 
     If the average foreign short-term interest rate exceeds the US rate, go
@@ -224,28 +251,21 @@ class DollarCarryStrategy(Strategy):
     name: str = "Dollar Carry Trade (8.3)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "us_rate_key": "USD",
-            "threshold": 0.001,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         interest_rates: dict[str, float] | None = kwargs.get("interest_rates")
-        if not interest_rates or self.us_rate_key not in interest_rates:
+        if not interest_rates or self.config.us_rate_key not in interest_rates:
             return signals
 
-        us_rate = interest_rates[self.us_rate_key]
+        us_rate = interest_rates[self.config.us_rate_key]
 
         # Collect foreign rates for each symbol
         foreign_rates: dict[str, float] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             if symbol in interest_rates:
                 foreign_rates[symbol] = interest_rates[symbol]
 
@@ -256,40 +276,48 @@ class DollarCarryStrategy(Strategy):
         spread = avg_foreign_rate - us_rate
         strength = float(min(abs(spread) / 0.03, 1.0))
 
-        if spread > self.threshold:
+        if spread > self.config.threshold:
             # Average foreign rate > US rate: long foreign basket, short USD
             weight = 1.0 / len(foreign_rates)
             for symbol in foreign_rates:
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    target_weight=weight,
-                    metadata={"avg_foreign_rate": float(avg_foreign_rate),
-                              "us_rate": float(us_rate),
-                              "spread": float(spread)},
-                ))
-        elif spread < -self.threshold:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        target_weight=weight,
+                        metadata={
+                            "avg_foreign_rate": float(avg_foreign_rate),
+                            "us_rate": float(us_rate),
+                            "spread": float(spread),
+                        },
+                    )
+                )
+        elif spread < -self.config.threshold:
             # US rate > average foreign rate: short foreign basket, long USD
             weight = -1.0 / len(foreign_rates)
             for symbol in foreign_rates:
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    target_weight=weight,
-                    metadata={"avg_foreign_rate": float(avg_foreign_rate),
-                              "us_rate": float(us_rate),
-                              "spread": float(spread)},
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        target_weight=weight,
+                        metadata={
+                            "avg_foreign_rate": float(avg_foreign_rate),
+                            "us_rate": float(us_rate),
+                            "spread": float(spread),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"interest_rates": True},

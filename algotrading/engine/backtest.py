@@ -13,7 +13,7 @@ from ..core.position import Trade
 from ..core.risk import RiskLimits, RiskManager
 from ..core.signal import Signal, SignalType
 from ..core.strategy import Strategy
-from ..core.types import AssetClass, OrderType, Side, Timeframe
+from ..core.types import OrderType, Side
 from ..data.base import DataProvider
 from .metrics import PerformanceMetrics, compute_metrics
 
@@ -42,15 +42,28 @@ class BacktestResult:
         """Plot equity curve and drawdown."""
         import matplotlib.pyplot as plt
 
-        fig, axes = plt.subplots(2, 1, figsize=(12, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1]})
+        fig, axes = plt.subplots(
+            2, 1, figsize=(12, 8), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
+        )
 
         # Equity curve
         ax1 = axes[0]
-        ax1.plot(self.equity_curve.index, self.equity_curve.values, label="Strategy", linewidth=1.5)
+        ax1.plot(
+            self.equity_curve.index,
+            self.equity_curve.values,
+            label="Strategy",
+            linewidth=1.5,
+        )
         if benchmark is not None:
             # Normalize benchmark to same starting value
             norm_bench = benchmark / benchmark.iloc[0] * self.equity_curve.iloc[0]
-            ax1.plot(norm_bench.index, norm_bench.values, label="Benchmark", linewidth=1, alpha=0.7)
+            ax1.plot(
+                norm_bench.index,
+                norm_bench.values,
+                label="Benchmark",
+                linewidth=1,
+                alpha=0.7,
+            )
         ax1.set_ylabel("Portfolio Value ($)")
         ax1.set_title("Backtest Results")
         ax1.legend()
@@ -126,7 +139,9 @@ class Backtester:
         )
 
         if not data:
-            raise ValueError("No data available for the specified symbols and date range.")
+            raise ValueError(
+                "No data available for the specified symbols and date range."
+            )
 
         # Build unified date index from all symbols
         all_dates: set[datetime] = set()
@@ -137,7 +152,9 @@ class Backtester:
         # Fetch benchmark if requested
         benchmark_curve = None
         if benchmark_symbol:
-            bench_df = self.data_provider.get_bars(benchmark_symbol, req.timeframe, start, end)
+            bench_df = self.data_provider.get_bars(
+                benchmark_symbol, req.timeframe, start, end
+            )
             if not bench_df.empty:
                 benchmark_curve = bench_df["Close"]
 
@@ -230,13 +247,15 @@ class Backtester:
                 for sym, pos in list(self.portfolio.get_all_positions().items()):
                     if sym not in desired_symbols:
                         side = Side.SELL if pos.is_long else Side.BUY
-                        self.broker.submit_order(Order(
-                            symbol=sym,
-                            side=side,
-                            quantity=abs(pos.quantity),
-                            order_type=OrderType.MARKET,
-                            strategy_name=self.strategy.name,
-                        ))
+                        self.broker.submit_order(
+                            Order(
+                                symbol=sym,
+                                side=side,
+                                quantity=abs(pos.quantity),
+                                order_type=OrderType.MARKET,
+                                strategy_name=self.strategy.name,
+                            )
+                        )
 
             # Record equity
             self.portfolio.record_equity(date, current_prices)
@@ -319,13 +338,15 @@ class Backtester:
                     or (signal.signal_type == SignalType.SHORT and current_qty > 0)
                 ):
                     close_side = Side.BUY if current_qty < 0 else Side.SELL
-                    orders.append(Order(
-                        symbol=signal.symbol,
-                        side=close_side,
-                        quantity=abs(current_qty),
-                        order_type=OrderType.MARKET,
-                        strategy_name=self.strategy.name,
-                    ))
+                    orders.append(
+                        Order(
+                            symbol=signal.symbol,
+                            side=close_side,
+                            quantity=abs(current_qty),
+                            order_type=OrderType.MARKET,
+                            strategy_name=self.strategy.name,
+                        )
+                    )
 
             order = Order(
                 symbol=signal.symbol,
@@ -340,7 +361,11 @@ class Backtester:
 
             orders.append(order)
 
-        elif signal.signal_type in (SignalType.EXIT, SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
+        elif signal.signal_type in (
+            SignalType.EXIT,
+            SignalType.EXIT_LONG,
+            SignalType.EXIT_SHORT,
+        ):
             pos = self.portfolio.get_position(signal.symbol)
             if pos is not None:
                 side = Side.SELL if pos.is_long else Side.BUY
@@ -377,8 +402,10 @@ class Backtester:
     def _compute_trade_returns(self, trades: list[Trade]) -> list[float]:
         """Compute per-round-trip trade returns."""
         # Track net position per symbol and compute returns on close
-        net_positions: dict[str, float] = {}  # symbol -> net qty (positive=long, negative=short)
-        avg_prices: dict[str, float] = {}     # symbol -> average entry price
+        net_positions: dict[
+            str, float
+        ] = {}  # symbol -> net qty (positive=long, negative=short)
+        avg_prices: dict[str, float] = {}  # symbol -> average entry price
         round_trip_returns: list[float] = []
 
         for trade in trades:
@@ -390,7 +417,9 @@ class Backtester:
                 # Opening a new position
                 net_positions[sym] = trade_qty
                 avg_prices[sym] = trade.price
-            elif (current_qty > 0 and trade_qty > 0) or (current_qty < 0 and trade_qty < 0):
+            elif (current_qty > 0 and trade_qty > 0) or (
+                current_qty < 0 and trade_qty < 0
+            ):
                 # Adding to existing position
                 total_cost = current_qty * avg_prices[sym] + trade_qty * trade.price
                 net_positions[sym] = current_qty + trade_qty
@@ -399,7 +428,6 @@ class Backtester:
             else:
                 # Reducing/closing position
                 entry_price = avg_prices.get(sym, trade.price)
-                close_qty = min(abs(trade_qty), abs(current_qty))
                 if current_qty > 0:
                     # Was long, selling to close
                     ret = (trade.price - entry_price) / entry_price

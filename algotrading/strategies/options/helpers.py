@@ -7,8 +7,8 @@ all options strategy implementations.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Any
+import datetime as dt
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -17,10 +17,10 @@ from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.types import OptionChain, OptionQuote
 from algotrading.indicators.volatility import historical_volatility
 
-
 # ---------------------------------------------------------------------------
 # Strike selection helpers
 # ---------------------------------------------------------------------------
+
 
 def get_underlying_price(data: dict[str, pd.DataFrame], symbol: str) -> float | None:
     """Extract the most recent close price for a symbol from OHLCV data."""
@@ -30,12 +30,16 @@ def get_underlying_price(data: dict[str, pd.DataFrame], symbol: str) -> float | 
     return float(df["Close"].iloc[-1])
 
 
-def get_atm_strike(chain: OptionChain, spot: float, option_type: str) -> OptionQuote | None:
+def get_atm_strike(
+    chain: OptionChain, spot: float, option_type: str
+) -> OptionQuote | None:
     """Return the at-the-money option closest to *spot*."""
     return chain.nearest_strike(spot, option_type)
 
 
-def get_otm_call(chain: OptionChain, spot: float, offset: float = 0.05) -> OptionQuote | None:
+def get_otm_call(
+    chain: OptionChain, spot: float, offset: float = 0.05
+) -> OptionQuote | None:
     """Return an OTM call with strike >= spot * (1 + offset).
 
     Falls back to the nearest call above the target if the exact strike
@@ -49,7 +53,9 @@ def get_otm_call(chain: OptionChain, spot: float, offset: float = 0.05) -> Optio
     return calls[-1] if calls else None
 
 
-def get_otm_put(chain: OptionChain, spot: float, offset: float = 0.05) -> OptionQuote | None:
+def get_otm_put(
+    chain: OptionChain, spot: float, offset: float = 0.05
+) -> OptionQuote | None:
     """Return an OTM put with strike <= spot * (1 - offset)."""
     target = spot * (1 - offset)
     puts = sorted(chain.puts(), key=lambda q: q.strike, reverse=True)
@@ -59,7 +65,9 @@ def get_otm_put(chain: OptionChain, spot: float, offset: float = 0.05) -> Option
     return puts[-1] if puts else None
 
 
-def get_itm_call(chain: OptionChain, spot: float, offset: float = 0.05) -> OptionQuote | None:
+def get_itm_call(
+    chain: OptionChain, spot: float, offset: float = 0.05
+) -> OptionQuote | None:
     """Return an ITM call with strike <= spot * (1 - offset)."""
     target = spot * (1 - offset)
     calls = sorted(chain.calls(), key=lambda q: q.strike, reverse=True)
@@ -69,7 +77,9 @@ def get_itm_call(chain: OptionChain, spot: float, offset: float = 0.05) -> Optio
     return calls[-1] if calls else None
 
 
-def get_itm_put(chain: OptionChain, spot: float, offset: float = 0.05) -> OptionQuote | None:
+def get_itm_put(
+    chain: OptionChain, spot: float, offset: float = 0.05
+) -> OptionQuote | None:
     """Return an ITM put with strike >= spot * (1 + offset)."""
     target = spot * (1 + offset)
     puts = sorted(chain.puts(), key=lambda q: q.strike)
@@ -113,8 +123,12 @@ def select_strikes_for_butterfly(
     candidates = chain.calls() if option_type == "call" else chain.puts()
     candidates_sorted = sorted(candidates, key=lambda q: q.strike)
 
-    lower = min(candidates_sorted, key=lambda q: abs(q.strike - lower_target), default=None)
-    upper = min(candidates_sorted, key=lambda q: abs(q.strike - upper_target), default=None)
+    lower = min(
+        candidates_sorted, key=lambda q: abs(q.strike - lower_target), default=None
+    )
+    upper = min(
+        candidates_sorted, key=lambda q: abs(q.strike - upper_target), default=None
+    )
 
     return lower, body, upper
 
@@ -125,7 +139,9 @@ def select_strikes_for_condor(
     option_type: str,
     inner_offset: float = 0.03,
     outer_offset: float = 0.06,
-) -> tuple[OptionQuote | None, OptionQuote | None, OptionQuote | None, OptionQuote | None]:
+) -> tuple[
+    OptionQuote | None, OptionQuote | None, OptionQuote | None, OptionQuote | None
+]:
     """Select K1 < K2 < K3 < K4 for a condor spread.
 
     K2 and K3 are inner strikes, K1 and K4 are outer wings.
@@ -176,12 +192,17 @@ def find_nearest_to_target(
 # Implied-volatility helpers
 # ---------------------------------------------------------------------------
 
+
 def chain_average_iv(chain: OptionChain) -> float | None:
     """Compute the average implied volatility across the option chain.
 
     Only considers quotes with a non-None implied_vol.
     """
-    ivs = [q.implied_vol for q in chain.quotes if q.implied_vol is not None and q.implied_vol > 0]
+    ivs = [
+        q.implied_vol
+        for q in chain.quotes
+        if q.implied_vol is not None and q.implied_vol > 0
+    ]
     if not ivs:
         return None
     return float(np.mean(ivs))
@@ -232,7 +253,13 @@ def compute_iv_percentile(
 # Entry-condition checkers
 # ---------------------------------------------------------------------------
 
-def is_bullish_trend(data: dict[str, pd.DataFrame], symbol: str, short_window: int = 20, long_window: int = 50) -> bool:
+
+def is_bullish_trend(
+    data: dict[str, pd.DataFrame],
+    symbol: str,
+    short_window: int = 20,
+    long_window: int = 50,
+) -> bool:
     """Check if the underlying is in a bullish trend (SMA crossover)."""
     df = data.get(symbol)
     if df is None or len(df) < long_window:
@@ -243,7 +270,12 @@ def is_bullish_trend(data: dict[str, pd.DataFrame], symbol: str, short_window: i
     return bool(short_ma.iloc[-1] > long_ma.iloc[-1])
 
 
-def is_bearish_trend(data: dict[str, pd.DataFrame], symbol: str, short_window: int = 20, long_window: int = 50) -> bool:
+def is_bearish_trend(
+    data: dict[str, pd.DataFrame],
+    symbol: str,
+    short_window: int = 20,
+    long_window: int = 50,
+) -> bool:
     """Check if the underlying is in a bearish trend (SMA crossover)."""
     df = data.get(symbol)
     if df is None or len(df) < long_window:
@@ -308,6 +340,7 @@ def is_neutral_outlook(
 # Option symbol construction
 # ---------------------------------------------------------------------------
 
+
 def make_option_symbol(underlying: str, quote: OptionQuote) -> str:
     """Construct a human-readable option symbol from an OptionQuote.
 
@@ -325,6 +358,7 @@ def make_option_symbol(underlying: str, quote: OptionQuote) -> str:
 # Signal construction helpers
 # ---------------------------------------------------------------------------
 
+
 def build_signal(
     underlying: str,
     signal_type: SignalType,
@@ -335,7 +369,7 @@ def build_signal(
 ) -> Signal:
     """Build a multi-leg Signal with sensible defaults."""
     return Signal(
-        timestamp=timestamp or datetime.utcnow(),
+        timestamp=datetime.now(tz=dt.timezone.utc) if timestamp is None else timestamp,
         symbol=underlying,
         signal_type=signal_type,
         strength=strength,
@@ -371,6 +405,7 @@ def mid_price(quote: OptionQuote) -> float:
 # ---------------------------------------------------------------------------
 # Expiry filtering
 # ---------------------------------------------------------------------------
+
 
 def filter_chain_by_dte(
     chain: OptionChain,

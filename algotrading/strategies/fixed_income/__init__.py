@@ -9,7 +9,11 @@ from .butterfly import (
 )
 from .factors import CarryFactorStrategy, LowRiskFactorStrategy, ValueFactorStrategy
 from .immunization import BondImmunizationStrategy
-from .portfolio import BarbellPortfolioStrategy, BulletPortfolioStrategy, LadderPortfolioStrategy
+from .portfolio import (
+    BarbellPortfolioStrategy,
+    BulletPortfolioStrategy,
+    LadderPortfolioStrategy,
+)
 from .yield_curve import RollingDownYieldCurveStrategy, YieldCurveSpreadStrategy
 
 __all__ = [

@@ -10,20 +10,28 @@ is unusually high, puts are expensive relative to calls, and a risk reversal
 (long call, short put) captures the reversion.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class VolSkewRiskReversalStrategy(Strategy):
+class VolSkewRiskReversalStrategyConfig(Config):
+    symbols: list[str]
+    skew_lookback: int = 252
+    entry_z: float = 1.5
+    exit_z: float = 0.5
+    put_delta: float = 0.25
+    call_delta: float = 0.25
+
+
+class VolSkewRiskReversalStrategy(Strategy[VolSkewRiskReversalStrategyConfig]):
     """Long Risk Reversal on Volatility Skew (Section 7.5).
 
     Measures the put-call IV skew (25-delta put IV minus 25-delta call IV)
@@ -56,18 +64,6 @@ class VolSkewRiskReversalStrategy(Strategy):
     name: str = "Vol Skew Risk Reversal (7.5)"
     asset_classes: list[AssetClass] = [AssetClass.VOLATILITY, AssetClass.OPTION]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "skew_lookback": 252,
-            "entry_z": 1.5,
-            "exit_z": 0.5,
-            "put_delta": 0.25,
-            "call_delta": 0.25,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_skew_from_chain(self, option_chain: Any, spot: float) -> float | None:
         """Compute put-call skew from an option chain."""
         if option_chain is None or not hasattr(option_chain, "quotes"):
@@ -97,14 +93,16 @@ class VolSkewRiskReversalStrategy(Strategy):
             return best_put.implied_vol - best_call.implied_vol
         return None
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
         skew_data: dict[str, pd.DataFrame] | None = kwargs.get("skew_data")
         option_chain = kwargs.get("option_chain")
 
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
             if df is None or len(df) == 0:
                 continue
@@ -125,25 +123,27 @@ class VolSkewRiskReversalStrategy(Strategy):
                     # Typical skew is ~0.03-0.08 for equities
                     if current_skew > 0.08:
                         strength = float(min((current_skew - 0.05) / 0.10, 1.0))
-                        signals.append(Signal(
-                            timestamp=now,
-                            symbol=symbol,
-                            signal_type=SignalType.LONG,
-                            strength=strength,
-                            metadata={
-                                "strategy": "risk_reversal",
-                                "current_skew": float(current_skew),
-                                "spot": spot,
-                            },
-                        ))
+                        signals.append(
+                            Signal(
+                                timestamp=now,
+                                symbol=symbol,
+                                signal_type=SignalType.LONG,
+                                strength=strength,
+                                metadata={
+                                    "strategy": "risk_reversal",
+                                    "current_skew": float(current_skew),
+                                    "spot": spot,
+                                },
+                            )
+                        )
                 continue
 
-            if skew_series is None or len(skew_series) < self.skew_lookback:
+            if skew_series is None or len(skew_series) < self.config.skew_lookback:
                 continue
 
             # Compute z-score
-            rolling_mean = skew_series.rolling(self.skew_lookback).mean()
-            rolling_std = skew_series.rolling(self.skew_lookback).std()
+            rolling_mean = skew_series.rolling(self.config.skew_lookback).mean()
+            rolling_std = skew_series.rolling(self.config.skew_lookback).std()
 
             current_skew = skew_series.iloc[-1]
             mean_val = rolling_mean.iloc[-1]
@@ -155,102 +155,111 @@ class VolSkewRiskReversalStrategy(Strategy):
             z_score = (current_skew - mean_val) / std_val
 
             # Trade logic
-            if z_score > self.entry_z:
+            if z_score > self.config.entry_z:
                 # Skew is historically steep: long risk reversal
                 # (buy OTM call, sell OTM put)
-                strength = float(min((z_score - self.entry_z) / 2.0, 1.0))
+                strength = float(min((z_score - self.config.entry_z) / 2.0, 1.0))
 
-                call_symbol = f"{symbol}_OTM_CALL_{self.call_delta}"
-                put_symbol = f"{symbol}_OTM_PUT_{self.put_delta}"
+                call_symbol = f"{symbol}_OTM_CALL_{self.config.call_delta}"
+                put_symbol = f"{symbol}_OTM_PUT_{self.config.put_delta}"
 
                 legs = [
                     SignalLeg(
                         symbol=call_symbol,
                         signal_type=SignalType.LONG,
                         ratio=1.0,
-                        metadata={"role": "long_call", "delta": self.call_delta},
+                        metadata={"role": "long_call", "delta": self.config.call_delta},
                     ),
                     SignalLeg(
                         symbol=put_symbol,
                         signal_type=SignalType.SHORT,
                         ratio=1.0,
-                        metadata={"role": "short_put", "delta": self.put_delta},
+                        metadata={"role": "short_put", "delta": self.config.put_delta},
                     ),
                 ]
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "risk_reversal",
-                        "skew": float(current_skew),
-                        "skew_z_score": float(z_score),
-                        "skew_mean": float(mean_val),
-                        "skew_std": float(std_val),
-                        "spot": spot,
-                    },
-                ))
-            elif z_score < -self.entry_z:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "risk_reversal",
+                            "skew": float(current_skew),
+                            "skew_z_score": float(z_score),
+                            "skew_mean": float(mean_val),
+                            "skew_std": float(std_val),
+                            "spot": spot,
+                        },
+                    )
+                )
+            elif z_score < -self.config.entry_z:
                 # Skew is unusually flat/inverted: short risk reversal
-                strength = float(min((abs(z_score) - self.entry_z) / 2.0, 1.0))
+                strength = float(min((abs(z_score) - self.config.entry_z) / 2.0, 1.0))
 
-                call_symbol = f"{symbol}_OTM_CALL_{self.call_delta}"
-                put_symbol = f"{symbol}_OTM_PUT_{self.put_delta}"
+                call_symbol = f"{symbol}_OTM_CALL_{self.config.call_delta}"
+                put_symbol = f"{symbol}_OTM_PUT_{self.config.put_delta}"
 
                 legs = [
                     SignalLeg(
                         symbol=call_symbol,
                         signal_type=SignalType.SHORT,
                         ratio=1.0,
-                        metadata={"role": "short_call", "delta": self.call_delta},
+                        metadata={
+                            "role": "short_call",
+                            "delta": self.config.call_delta,
+                        },
                     ),
                     SignalLeg(
                         symbol=put_symbol,
                         signal_type=SignalType.LONG,
                         ratio=1.0,
-                        metadata={"role": "long_put", "delta": self.put_delta},
+                        metadata={"role": "long_put", "delta": self.config.put_delta},
                     ),
                 ]
 
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=strength,
-                    legs=legs,
-                    metadata={
-                        "strategy": "short_risk_reversal",
-                        "skew": float(current_skew),
-                        "skew_z_score": float(z_score),
-                        "skew_mean": float(mean_val),
-                        "skew_std": float(std_val),
-                        "spot": spot,
-                    },
-                ))
-            elif abs(z_score) < self.exit_z:
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=strength,
+                        legs=legs,
+                        metadata={
+                            "strategy": "short_risk_reversal",
+                            "skew": float(current_skew),
+                            "skew_z_score": float(z_score),
+                            "skew_mean": float(mean_val),
+                            "skew_std": float(std_val),
+                            "spot": spot,
+                        },
+                    )
+                )
+            elif abs(z_score) < self.config.exit_z:
                 # Skew normalized: exit any existing positions
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.EXIT,
-                    strength=0.5,
-                    metadata={
-                        "reason": "skew_normalized",
-                        "skew": float(current_skew),
-                        "skew_z_score": float(z_score),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.EXIT,
+                        strength=0.5,
+                        metadata={
+                            "reason": "skew_normalized",
+                            "skew": float(current_skew),
+                            "skew_z_score": float(z_score),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.skew_lookback + 10,
+            lookback_days=self.config.skew_lookback + 10,
             need_options_chain=True,
             extra={"skew_data": True},
         )

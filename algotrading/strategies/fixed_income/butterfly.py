@@ -11,20 +11,32 @@ Implements:
 - MaturityWeightedButterfly (5.8.1): beta = (T2-T1)/(T3-T2).
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from pydantic import computed_field
 
+from algotrading.core.base_config import Config
+from algotrading.core.market_data import BondInfo
 from algotrading.core.signal import Signal, SignalLeg, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class DollarDurationNeutralButterfly(Strategy):
+class DollarDurationNeutralButterflyConfig(Config):
+    short_wing: str
+    body: str
+    long_wing: str
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.short_wing, self.body, self.long_wing]
+
+
+class DollarDurationNeutralButterfly(Strategy[DollarDurationNeutralButterflyConfig]):
     """Dollar-Duration-Neutral Butterfly (Section 5.6).
 
     Long barbell (short + long maturity bonds), short bullet (medium maturity).
@@ -53,16 +65,6 @@ class DollarDurationNeutralButterfly(Strategy):
     name: str = "Dollar-Duration-Neutral Butterfly (5.6)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_wing": symbols[0] if len(symbols) >= 3 else "",
-            "body": symbols[1] if len(symbols) >= 3 else "",
-            "long_wing": symbols[2] if len(symbols) >= 3 else "",
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_weights(
         self, dd_short: float, dd_body: float, dd_long: float
     ) -> tuple[float, float, float] | None:
@@ -85,22 +87,24 @@ class DollarDurationNeutralButterfly(Strategy):
 
         return (w_short, -1.0, w_long)
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
-        short_info = bond_info.get(self.short_wing, {})
-        body_info = bond_info.get(self.body, {})
-        long_info = bond_info.get(self.long_wing, {})
+        short_info = bond_info.get(self.config.short_wing, BondInfo())
+        body_info = bond_info.get(self.config.body, BondInfo())
+        long_info = bond_info.get(self.config.long_wing, BondInfo())
 
         # Dollar duration = price * duration / 100
-        dd_short = short_info.get("price", 100) * short_info.get("duration", 0) / 100
-        dd_body = body_info.get("price", 100) * body_info.get("duration", 0) / 100
-        dd_long = long_info.get("price", 100) * long_info.get("duration", 0) / 100
+        dd_short = short_info.price * short_info.duration / 100
+        dd_body = body_info.price * body_info.duration / 100
+        dd_long = long_info.price * long_info.duration / 100
 
         if dd_short == 0 or dd_body == 0 or dd_long == 0:
             return signals
@@ -112,50 +116,75 @@ class DollarDurationNeutralButterfly(Strategy):
         w_short, w_body, w_long = weights
 
         # Butterfly spread = 2*y_body - y_short - y_long
-        y_short = short_info.get("yield", 0)
-        y_body = body_info.get("yield", 0)
-        y_long = long_info.get("yield", 0)
+        y_short = short_info.yield_
+        y_body = body_info.yield_
+        y_long = long_info.yield_
         butterfly_spread = 2 * y_body - y_short - y_long
 
         legs = [
-            SignalLeg(symbol=self.short_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_short), metadata={"role": "short_wing"}),
-            SignalLeg(symbol=self.body, signal_type=SignalType.SHORT,
-                      ratio=1.0, metadata={"role": "body"}),
-            SignalLeg(symbol=self.long_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_long), metadata={"role": "long_wing"}),
+            SignalLeg(
+                symbol=self.config.short_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_short),
+                metadata={"role": "short_wing"},
+            ),
+            SignalLeg(
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                ratio=1.0,
+                metadata={"role": "body"},
+            ),
+            SignalLeg(
+                symbol=self.config.long_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_long),
+                metadata={"role": "long_wing"},
+            ),
         ]
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.body,
-            signal_type=SignalType.SHORT,
-            strength=0.7,
-            legs=legs,
-            metadata={
-                "strategy": "dd_neutral_butterfly",
-                "w_short": float(w_short),
-                "w_body": float(w_body),
-                "w_long": float(w_long),
-                "butterfly_spread": float(butterfly_spread),
-                "dd_short": float(dd_short),
-                "dd_body": float(dd_body),
-                "dd_long": float(dd_long),
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                strength=0.7,
+                legs=legs,
+                metadata={
+                    "strategy": "dd_neutral_butterfly",
+                    "w_short": float(w_short),
+                    "w_body": float(w_body),
+                    "w_long": float(w_long),
+                    "butterfly_spread": float(butterfly_spread),
+                    "dd_short": float(dd_short),
+                    "dd_body": float(dd_body),
+                    "dd_long": float(dd_long),
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.short_wing, self.body, self.long_wing],
+            symbols=[self.config.short_wing, self.config.body, self.config.long_wing],
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},
         )
 
 
-class FiftyFiftyButterfly(Strategy):
+class FiftyFiftyButterflyConfig(Config):
+    short_wing: str
+    body: str
+    long_wing: str
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.short_wing, self.body, self.long_wing]
+
+
+class FiftyFiftyButterfly(Strategy[FiftyFiftyButterflyConfig]):
     """Fifty-Fifty Butterfly (Section 5.7).
 
     Equal dollar-duration in each wing.  Each wing contributes 50% of the
@@ -170,31 +199,23 @@ class FiftyFiftyButterfly(Strategy):
     name: str = "Fifty-Fifty Butterfly (5.7)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_wing": symbols[0] if len(symbols) >= 3 else "",
-            "body": symbols[1] if len(symbols) >= 3 else "",
-            "long_wing": symbols[2] if len(symbols) >= 3 else "",
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
-        short_info = bond_info.get(self.short_wing, {})
-        body_info = bond_info.get(self.body, {})
-        long_info = bond_info.get(self.long_wing, {})
+        short_info = bond_info.get(self.config.short_wing, BondInfo())
+        body_info = bond_info.get(self.config.body, BondInfo())
+        long_info = bond_info.get(self.config.long_wing, BondInfo())
 
-        dd_short = short_info.get("price", 100) * short_info.get("duration", 0) / 100
-        dd_body = body_info.get("price", 100) * body_info.get("duration", 0) / 100
-        dd_long = long_info.get("price", 100) * long_info.get("duration", 0) / 100
+        dd_short = short_info.price * short_info.duration / 100
+        dd_body = body_info.price * body_info.duration / 100
+        dd_long = long_info.price * long_info.duration / 100
 
         if dd_short <= 0 or dd_body <= 0 or dd_long <= 0:
             return signals
@@ -204,39 +225,65 @@ class FiftyFiftyButterfly(Strategy):
         w_long = (0.5 * dd_body) / dd_long
 
         legs = [
-            SignalLeg(symbol=self.short_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_short), metadata={"role": "short_wing"}),
-            SignalLeg(symbol=self.body, signal_type=SignalType.SHORT,
-                      ratio=1.0, metadata={"role": "body"}),
-            SignalLeg(symbol=self.long_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_long), metadata={"role": "long_wing"}),
+            SignalLeg(
+                symbol=self.config.short_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_short),
+                metadata={"role": "short_wing"},
+            ),
+            SignalLeg(
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                ratio=1.0,
+                metadata={"role": "body"},
+            ),
+            SignalLeg(
+                symbol=self.config.long_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_long),
+                metadata={"role": "long_wing"},
+            ),
         ]
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.body,
-            signal_type=SignalType.SHORT,
-            strength=0.7,
-            legs=legs,
-            metadata={
-                "strategy": "fifty_fifty_butterfly",
-                "w_short": float(w_short),
-                "w_long": float(w_long),
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                strength=0.7,
+                legs=legs,
+                metadata={
+                    "strategy": "fifty_fifty_butterfly",
+                    "w_short": float(w_short),
+                    "w_long": float(w_long),
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.short_wing, self.body, self.long_wing],
+            symbols=[self.config.short_wing, self.config.body, self.config.long_wing],
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},
         )
 
 
-class RegressionWeightedButterfly(Strategy):
+class RegressionWeightedButterflyConfig(Config):
+    short_wing: str
+    body: str
+    long_wing: str
+    regression_window: int = 252
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.short_wing, self.body, self.long_wing]
+
+
+class RegressionWeightedButterfly(Strategy[RegressionWeightedButterflyConfig]):
     """Regression-Weighted Butterfly (Section 5.8).
 
     Weight the wings using a historical regression coefficient beta.
@@ -258,46 +305,52 @@ class RegressionWeightedButterfly(Strategy):
     name: str = "Regression-Weighted Butterfly (5.8)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_wing": symbols[0] if len(symbols) >= 3 else "",
-            "body": symbols[1] if len(symbols) >= 3 else "",
-            "long_wing": symbols[2] if len(symbols) >= 3 else "",
-            "regression_window": 252,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
     def _compute_regression_betas(
         self, data: dict[str, pd.DataFrame]
     ) -> tuple[float, float] | None:
         """Regress body yield changes on wing yield changes."""
-        short_df = data.get(self.short_wing)
-        body_df = data.get(self.body)
-        long_df = data.get(self.long_wing)
+        short_df = data.get(self.config.short_wing)
+        body_df = data.get(self.config.body)
+        long_df = data.get(self.config.long_wing)
 
         if short_df is None or body_df is None or long_df is None:
             return None
 
         min_len = min(len(short_df), len(body_df), len(long_df))
-        if min_len < self.regression_window:
+        if min_len < self.config.regression_window:
             return None
 
         # Use Close prices (bond prices proxy for yields in inverse)
-        dy_short = short_df["Close"].pct_change().iloc[-self.regression_window:].dropna()
-        dy_body = body_df["Close"].pct_change().iloc[-self.regression_window:].dropna()
-        dy_long = long_df["Close"].pct_change().iloc[-self.regression_window:].dropna()
+        dy_short = (
+            short_df["Close"]
+            .pct_change()
+            .iloc[-self.config.regression_window :]
+            .dropna()
+        )
+        dy_body = (
+            body_df["Close"]
+            .pct_change()
+            .iloc[-self.config.regression_window :]
+            .dropna()
+        )
+        dy_long = (
+            long_df["Close"]
+            .pct_change()
+            .iloc[-self.config.regression_window :]
+            .dropna()
+        )
 
         # Align
         common = dy_short.index.intersection(dy_body.index).intersection(dy_long.index)
         if len(common) < 30:
             return None
 
-        X = np.column_stack([
-            dy_short.loc[common].values,
-            dy_long.loc[common].values,
-        ])
+        X = np.column_stack(
+            [
+                dy_short.loc[common].values,
+                dy_long.loc[common].values,
+            ]
+        )
         y = dy_body.loc[common].values
 
         # OLS: beta = (X'X)^-1 X'y
@@ -309,11 +362,13 @@ class RegressionWeightedButterfly(Strategy):
         except np.linalg.LinAlgError:
             return None
 
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
@@ -323,13 +378,13 @@ class RegressionWeightedButterfly(Strategy):
 
         beta_short, beta_long = betas
 
-        short_info = bond_info.get(self.short_wing, {})
-        body_info = bond_info.get(self.body, {})
-        long_info = bond_info.get(self.long_wing, {})
+        short_info = bond_info.get(self.config.short_wing, BondInfo())
+        body_info = bond_info.get(self.config.body, BondInfo())
+        long_info = bond_info.get(self.config.long_wing, BondInfo())
 
-        dd_short = short_info.get("price", 100) * short_info.get("duration", 0) / 100
-        dd_body = body_info.get("price", 100) * body_info.get("duration", 0) / 100
-        dd_long = long_info.get("price", 100) * long_info.get("duration", 0) / 100
+        dd_short = short_info.price * short_info.duration / 100
+        dd_body = body_info.price * body_info.duration / 100
+        dd_long = long_info.price * long_info.duration / 100
 
         if dd_short <= 0 or dd_body <= 0 or dd_long <= 0:
             return signals
@@ -346,41 +401,66 @@ class RegressionWeightedButterfly(Strategy):
         w_long = (w_long_pct * dd_body) / dd_long
 
         legs = [
-            SignalLeg(symbol=self.short_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_short), metadata={"role": "short_wing"}),
-            SignalLeg(symbol=self.body, signal_type=SignalType.SHORT,
-                      ratio=1.0, metadata={"role": "body"}),
-            SignalLeg(symbol=self.long_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_long), metadata={"role": "long_wing"}),
+            SignalLeg(
+                symbol=self.config.short_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_short),
+                metadata={"role": "short_wing"},
+            ),
+            SignalLeg(
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                ratio=1.0,
+                metadata={"role": "body"},
+            ),
+            SignalLeg(
+                symbol=self.config.long_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_long),
+                metadata={"role": "long_wing"},
+            ),
         ]
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.body,
-            signal_type=SignalType.SHORT,
-            strength=0.7,
-            legs=legs,
-            metadata={
-                "strategy": "regression_weighted_butterfly",
-                "beta_short": float(beta_short),
-                "beta_long": float(beta_long),
-                "w_short": float(w_short),
-                "w_long": float(w_long),
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                strength=0.7,
+                legs=legs,
+                metadata={
+                    "strategy": "regression_weighted_butterfly",
+                    "beta_short": float(beta_short),
+                    "beta_long": float(beta_long),
+                    "w_short": float(w_short),
+                    "w_long": float(w_long),
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.short_wing, self.body, self.long_wing],
+            symbols=[self.config.short_wing, self.config.body, self.config.long_wing],
             timeframe=Timeframe.DAILY,
-            lookback_days=self.regression_window + 10,
+            lookback_days=self.config.regression_window + 10,
             extra={"bond_info": True},
         )
 
 
-class MaturityWeightedButterfly(Strategy):
+class MaturityWeightedButterflyConfig(Config):
+    short_wing: str
+    body: str
+    long_wing: str
+
+    @computed_field
+    @property
+    def symbols(self) -> list[str]:
+        return [self.short_wing, self.body, self.long_wing]
+
+
+class MaturityWeightedButterfly(Strategy[MaturityWeightedButterflyConfig]):
     """Maturity-Weighted Butterfly (Section 5.8.1).
 
     A special case of the regression-weighted butterfly where the regression
@@ -399,40 +479,32 @@ class MaturityWeightedButterfly(Strategy):
     name: str = "Maturity-Weighted Butterfly (5.8.1)"
     asset_classes: list[AssetClass] = [AssetClass.BOND]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "short_wing": symbols[0] if len(symbols) >= 3 else "",
-            "body": symbols[1] if len(symbols) >= 3 else "",
-            "long_wing": symbols[2] if len(symbols) >= 3 else "",
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
-        bond_info: dict[str, dict] | None = kwargs.get("bond_info")
+        bond_info: dict[str, BondInfo] | None = kwargs.get("bond_info")
         if not bond_info:
             return signals
 
-        short_info = bond_info.get(self.short_wing, {})
-        body_info = bond_info.get(self.body, {})
-        long_info = bond_info.get(self.long_wing, {})
+        short_info = bond_info.get(self.config.short_wing, BondInfo())
+        body_info = bond_info.get(self.config.body, BondInfo())
+        long_info = bond_info.get(self.config.long_wing, BondInfo())
 
-        t1 = short_info.get("maturity", 0)
-        t2 = body_info.get("maturity", 0)
-        t3 = long_info.get("maturity", 0)
+        t1 = short_info.maturity
+        t2 = body_info.maturity
+        t3 = long_info.maturity
 
         if t3 <= t2 or t2 <= t1:
             return signals
 
         beta = (t2 - t1) / (t3 - t2)
 
-        dd_short = short_info.get("price", 100) * short_info.get("duration", 0) / 100
-        dd_body = body_info.get("price", 100) * body_info.get("duration", 0) / 100
-        dd_long = long_info.get("price", 100) * long_info.get("duration", 0) / 100
+        dd_short = short_info.price * short_info.duration / 100
+        dd_body = body_info.price * body_info.duration / 100
+        dd_long = long_info.price * long_info.duration / 100
 
         if dd_short <= 0 or dd_body <= 0 or dd_long <= 0:
             return signals
@@ -445,36 +517,50 @@ class MaturityWeightedButterfly(Strategy):
         w_long = (w_long_pct * dd_body) / dd_long
 
         legs = [
-            SignalLeg(symbol=self.short_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_short), metadata={"role": "short_wing"}),
-            SignalLeg(symbol=self.body, signal_type=SignalType.SHORT,
-                      ratio=1.0, metadata={"role": "body"}),
-            SignalLeg(symbol=self.long_wing, signal_type=SignalType.LONG,
-                      ratio=abs(w_long), metadata={"role": "long_wing"}),
+            SignalLeg(
+                symbol=self.config.short_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_short),
+                metadata={"role": "short_wing"},
+            ),
+            SignalLeg(
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                ratio=1.0,
+                metadata={"role": "body"},
+            ),
+            SignalLeg(
+                symbol=self.config.long_wing,
+                signal_type=SignalType.LONG,
+                ratio=abs(w_long),
+                metadata={"role": "long_wing"},
+            ),
         ]
 
-        signals.append(Signal(
-            timestamp=now,
-            symbol=self.body,
-            signal_type=SignalType.SHORT,
-            strength=0.7,
-            legs=legs,
-            metadata={
-                "strategy": "maturity_weighted_butterfly",
-                "beta": float(beta),
-                "t1": float(t1),
-                "t2": float(t2),
-                "t3": float(t3),
-                "w_short": float(w_short),
-                "w_long": float(w_long),
-            },
-        ))
+        signals.append(
+            Signal(
+                timestamp=now,
+                symbol=self.config.body,
+                signal_type=SignalType.SHORT,
+                strength=0.7,
+                legs=legs,
+                metadata={
+                    "strategy": "maturity_weighted_butterfly",
+                    "beta": float(beta),
+                    "t1": float(t1),
+                    "t2": float(t2),
+                    "t3": float(t3),
+                    "w_short": float(w_short),
+                    "w_long": float(w_long),
+                },
+            )
+        )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=[self.short_wing, self.body, self.long_wing],
+            symbols=[self.config.short_wing, self.config.body, self.config.long_wing],
             timeframe=Timeframe.DAILY,
             lookback_days=30,
             extra={"bond_info": True},

@@ -6,20 +6,28 @@ The combined score is used to rank currencies cross-sectionally, going long the
 top portfolio and short the bottom.
 """
 
-from __future__ import annotations
-
 from datetime import datetime
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
+from algotrading.core.base_config import Config
 from algotrading.core.signal import Signal, SignalType
 from algotrading.core.strategy import DataRequirements, Strategy
 from algotrading.core.types import AssetClass, Timeframe
 
 
-class FXMomentumCarryStrategy(Strategy):
+class FXMomentumCarryStrategyConfig(Config):
+    symbols: list[str]
+    formation_period: int = 60
+    momentum_weight: float = 0.5
+    carry_weight: float = 0.5
+    long_pct: float = 0.8
+    short_pct: float = 0.2
+    base_rate: float = 0.05
+
+
+class FXMomentumCarryStrategy(Strategy[FXMomentumCarryStrategyConfig]):
     """FX Momentum & Carry Combo (Section 8.4).
 
     For each currency pair:
@@ -51,20 +59,9 @@ class FXMomentumCarryStrategy(Strategy):
     name: str = "FX Momentum & Carry Combo (8.4)"
     asset_classes: list[AssetClass] = [AssetClass.FOREX]
 
-    def __init__(self, symbols: list[str], **params: Any) -> None:
-        self.symbols = symbols
-        defaults: dict[str, Any] = {
-            "formation_period": 60,
-            "momentum_weight": 0.5,
-            "carry_weight": 0.5,
-            "long_pct": 0.8,
-            "short_pct": 0.2,
-            "base_rate": 0.05,
-        }
-        defaults.update(params)
-        super().__init__(**defaults)
-
-    def generate_signals(self, data: dict[str, pd.DataFrame], **kwargs: Any) -> list[Signal]:
+    def generate_signals(
+        self, data: dict[str, pd.DataFrame], **kwargs: Any
+    ) -> list[Signal]:
         signals: list[Signal] = []
         now = datetime.now()
 
@@ -72,20 +69,22 @@ class FXMomentumCarryStrategy(Strategy):
 
         # -- Momentum scores --
         momentum_scores: dict[str, float] = {}
-        for symbol in self.symbols:
+        for symbol in self.config.symbols:
             df = data.get(symbol)
-            if df is None or len(df) < self.formation_period + 1:
+            if df is None or len(df) < self.config.formation_period + 1:
                 continue
             close = df["Close"]
-            ret = close.iloc[-1] / close.iloc[-self.formation_period] - 1.0
+            ret = close.iloc[-1] / close.iloc[-self.config.formation_period] - 1.0
             momentum_scores[symbol] = float(ret)
 
         # -- Carry scores --
         carry_scores: dict[str, float] = {}
         if interest_rates:
-            for symbol in self.symbols:
+            for symbol in self.config.symbols:
                 if symbol in interest_rates:
-                    carry_scores[symbol] = interest_rates[symbol] - self.base_rate
+                    carry_scores[symbol] = (
+                        interest_rates[symbol] - self.config.base_rate
+                    )
 
         # Determine common universe
         if carry_scores:
@@ -111,56 +110,65 @@ class FXMomentumCarryStrategy(Strategy):
             carry_ranks = pd.Series(0.5, index=mom_ranks.index)
 
         # Combined score
-        total_weight = self.momentum_weight + self.carry_weight
+        total_weight = self.config.momentum_weight + self.config.carry_weight
         combined = (
-            self.momentum_weight * mom_ranks + self.carry_weight * carry_ranks
+            self.config.momentum_weight * mom_ranks
+            + self.config.carry_weight * carry_ranks
         ) / total_weight
         combined_ranks = combined.rank(pct=True)
 
-        n_long = int((combined_ranks >= self.long_pct).sum())
-        n_short = int((combined_ranks <= self.short_pct).sum())
+        n_long = int((combined_ranks >= self.config.long_pct).sum())
+        n_short = int((combined_ranks <= self.config.short_pct).sum())
 
         for symbol in common_symbols:
             pct_rank = combined_ranks[symbol]
-            if pct_rank >= self.long_pct:
-                strength = float((pct_rank - self.long_pct) / (1.0 - self.long_pct))
+            if pct_rank >= self.config.long_pct:
+                strength = float(
+                    (pct_rank - self.config.long_pct) / (1.0 - self.config.long_pct)
+                )
                 weight = 1.0 / max(n_long, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.LONG,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "momentum_return": float(mom_series[symbol]),
-                        "momentum_rank": float(mom_ranks[symbol]),
-                        "carry_rank": float(carry_ranks[symbol]),
-                        "combined_rank": float(pct_rank),
-                    },
-                ))
-            elif pct_rank <= self.short_pct:
-                strength = float((self.short_pct - pct_rank) / self.short_pct)
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.LONG,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "momentum_return": float(mom_series[symbol]),
+                            "momentum_rank": float(mom_ranks[symbol]),
+                            "carry_rank": float(carry_ranks[symbol]),
+                            "combined_rank": float(pct_rank),
+                        },
+                    )
+                )
+            elif pct_rank <= self.config.short_pct:
+                strength = float(
+                    (self.config.short_pct - pct_rank) / self.config.short_pct
+                )
                 weight = -1.0 / max(n_short, 1)
-                signals.append(Signal(
-                    timestamp=now,
-                    symbol=symbol,
-                    signal_type=SignalType.SHORT,
-                    strength=min(strength, 1.0),
-                    target_weight=weight,
-                    metadata={
-                        "momentum_return": float(mom_series[symbol]),
-                        "momentum_rank": float(mom_ranks[symbol]),
-                        "carry_rank": float(carry_ranks[symbol]),
-                        "combined_rank": float(pct_rank),
-                    },
-                ))
+                signals.append(
+                    Signal(
+                        timestamp=now,
+                        symbol=symbol,
+                        signal_type=SignalType.SHORT,
+                        strength=min(strength, 1.0),
+                        target_weight=weight,
+                        metadata={
+                            "momentum_return": float(mom_series[symbol]),
+                            "momentum_rank": float(mom_ranks[symbol]),
+                            "carry_rank": float(carry_ranks[symbol]),
+                            "combined_rank": float(pct_rank),
+                        },
+                    )
+                )
 
         return signals
 
     def required_data(self) -> DataRequirements:
         return DataRequirements(
-            symbols=self.symbols,
+            symbols=self.config.symbols,
             timeframe=Timeframe.DAILY,
-            lookback_days=self.formation_period + 10,
+            lookback_days=self.config.formation_period + 10,
             extra={"interest_rates": True},
         )
